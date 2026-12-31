@@ -1747,7 +1747,7 @@ priv fn ShellState.resolve_input_redirs(
         match r {
             RedirKind.In { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
-                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
+                if st.vfs.strict && (st.elsewhere(name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return .Err(EvalResult { exit_code: 1, stdout: "", stderr: exp_err.clone(), flow: FlowKind.Exit { code: 1 } })
                 }
@@ -1814,7 +1814,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
         match r {
             RedirKind.Out { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
-                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
+                if st.vfs.strict && (st.elsewhere(name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
@@ -1837,7 +1837,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
             }
             RedirKind.Append { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
-                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
+                if st.vfs.strict && (st.elsewhere(name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
@@ -1861,7 +1861,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
             }
             RedirKind.ErrOut { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
-                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
+                if st.vfs.strict && (st.elsewhere(name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
@@ -1884,7 +1884,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
             }
             RedirKind.ErrAppend { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
-                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
+                if st.vfs.strict && (st.elsewhere(name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
@@ -1908,7 +1908,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
             }
             RedirKind.BothOut { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
-                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
+                if st.vfs.strict && (st.elsewhere(name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
@@ -1934,7 +1934,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
             }
             RedirKind.BothAppend { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
-                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
+                if st.vfs.strict && (st.elsewhere(name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
@@ -2830,7 +2830,7 @@ priv fn ShellState.expand_one_word_multi(mut st: ShellState, w: Word, mut exp_er
     let final_words: Vec<str> = []
     for chunk in chunked {
         if !st.opt_noglob && chunk_has_unquoted_glob(chunk) {
-            if st.vfs.strict && outside(st.cwd, join_chunk_text(chunk)) { st.vfs.leave(join_chunk_text(chunk)) }
+            if st.vfs.strict && st.elsewhere(join_chunk_text(chunk)) { st.vfs.leave(join_chunk_text(chunk)) }
             let matches = st.expand_glob_chunk(chunk)
             if !matches.is_empty() {
                 for m in matches {

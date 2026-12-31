@@ -125,6 +125,19 @@ pub fn outside(cwd: str, path: str) -> bool {
     true
 }
 
+/// A path that only Linux can judge: outside the hut's folders, or one that goes up out of a folder that isn't there or
+/// that is a link. The simulation shortens `a/../b` to `b` without looking at `a`.
+fn ShellState.elsewhere(st: ShellState, path: str) -> bool {
+    if outside(st.cwd, path) { return true }
+    if !path.contains("..") { return false }
+    let so_far = if path.starts_with("/") { "/" } else { st.cwd.clone() }
+    for part in path.split("/") {
+        if part == ".." && (!st.vfs.is_dir(so_far) || st.vfs.is_symlink(so_far)) { return true }
+        so_far = normalize_path(so_far, part)
+    }
+    false
+}
+
 /// What the simulation knows about a command. It leaves for every option that isn't named here.
 priv struct Known {
     /// Options of one letter, without and with a value.
@@ -262,7 +275,7 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
             let only = false
             let empty = false
             for a in args {
-                if a.starts_with("-") && !a.starts_with("--") && a.contains("o") { only = true } else if a.contains("*") || a.contains("?") || a.contains("{") || a.contains("\\b") || a.contains("\\<") || a.contains("\\>") || a.contains("\\B") || a == "^" || a == "$" || a == "" { empty = true }
+                if a.starts_with("-") && !a.starts_with("--") && a.contains("o") { only = true } else if a.contains("*") || a.contains("?") || a.contains("{") || a.contains("\\b") || a.contains("\\<") || a.contains("\\>") || a.contains("\\B") || a.replace("^", "").replace("$", "").len() == 0 { empty = true }
             }
             if only && empty { return .Some("grep -o that can match nothing") }
         }
@@ -324,7 +337,7 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
         if a == "-" { continue }
         if name == "awk" && a.contains("=") { continue }
         files += 1
-        if outside(st.cwd, a) { return .Some(a) }
+        if st.elsewhere(a) { return .Some(a) }
         let path = normalize_path(st.cwd, a)
         if name == "ln" && a.contains("..") { return .Some("a link that goes up") }
         if one_of(name, ["cd", "touch", "mkdir", "rmdir", "rm", "ls", "mv", "cp", "realpath", "readlink", "ln", "sha256sum", "md5sum", "sha1sum"]) { continue }
@@ -338,6 +351,8 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
     if one_of(name, ["grep", "egrep", "sed", "awk", "gawk"]) && st.regex_risky(name, args, stdin) { return .Some("a pattern that can take long") }
     if name == "nl" && files > 1 { return .Some("nl with two files") }
     if name == "uniq" && files > 1 { return .Some("uniq with two files") }
+    // `tail -2` is an old way to write it, and only for one file.
+    if name == "tail" && files > 1 { for x in args { if x.len() > 1 && x.starts_with("-") && only_digits(x[1..]) { return .Some("tail with a number and two files") } } }
     if name == "sed" && sed_open_end(st, args, stdin) { return .Some("sed at the end of a file without a new line") }
     if files == 0 && name == "grep" && !st.vfs.odd.is_empty() { return .Some("a file that isn't text") }
     if k.ascii {
@@ -477,7 +492,7 @@ fn ShellState.test_unsure(st: ShellState, args: Vec<str>) -> Option<str> {
         if a.len() != 2 && a.len() != 3 || a.byte(0) != '-' { continue }
         if one_of(a, ["-nt", "-ot", "-ef"]) { return .Some("test $a") }
         if a.len() == 2 && has("txOGNkugpSbc", a.byte(1)) { return .Some("test $a") }
-        if a.len() == 2 && has("efdsrwLh", a.byte(1)) && i + 1 < args.len() && args[i + 1] != "]" && outside(st.cwd, args[i + 1]) { return .Some(args[i + 1].clone()) }
+        if a.len() == 2 && has("efdsrwLh", a.byte(1)) && i + 1 < args.len() && args[i + 1] != "]" && st.elsewhere(args[i + 1]) { return .Some(args[i + 1].clone()) }
     }
     .None
 }
@@ -489,7 +504,7 @@ fn ShellState.find_unsure(st: ShellState, args: Vec<str>) -> Option<str> {
         let a: view str = args[i]
         i += 1
         if !started && !a.starts_with("-") && a != "!" && a != "(" {
-            if outside(st.cwd, a) { return .Some(a.to_owned()) }
+            if st.elsewhere(a) { return .Some(a.to_owned()) }
             continue
         }
         started = true

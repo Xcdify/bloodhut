@@ -35,6 +35,11 @@ def _():
     eq(run(h, 'cat a l; ls; pwd')['out'], 'keep\nkeep\na\nd\nl\n/work\n'); end(h)
 @test
 def _():
+    "a path through a folder that is not there goes to Linux"
+    h = new(files={'a': '1\n', 'd/b': '2\n'}); eq(run(h, 'cat d/../a; cd d; cat ../a')['ran'], 'simulated')
+    r = run(h, 'cat x/../a || echo no'); eq((r['ran'], r['out']), ('linux', 'no\n')); end(h)
+@test
+def _():
     "a crash of the simulation is not noticed: the hut goes on in Linux"
     h = new(files={'in.txt': '3\n1\n2\n'}); run(h, 'sort in.txt > out.txt; mkdir d; cd d'); run(h, 'echo x > y')
     os.kill(int(subprocess.check_output(['pgrep', '-nf', 'bloodhut-quick'])), 0)
