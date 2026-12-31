@@ -1,6 +1,6 @@
 # <img align="absmiddle" width="38" alt="" src="docs/icon.svg"> Bloodhut
 
-Sandboxes for agents, in [Blood](https://github.com/anomalyco/blood). A hut starts as a **simulated** shell that takes 13 KB and answers in 0.1 ms. When a command needs more than that, the hut becomes **real Linux**: a virtual machine with Debian, Python, Node, git, gcc and Docker, with the same files, in the same folder. The agent doesn't have to choose, and doesn't notice.
+Sandboxes for agents, in [Blood](https://github.com/anomalyco/blood). A hut starts as a **simulated** shell that takes 12 KB and answers in 0.1 ms. When a command needs more than that, the hut becomes **real Linux**: a virtual machine with Debian, Python, Node, git, gcc and Docker, with the same files, in the same folder. The agent doesn't have to choose, and doesn't notice.
 
 [![Watch it in 28 seconds, with sound](docs/film.jpg)](https://ogentoai.github.io/bloodhut/)
 
@@ -39,20 +39,20 @@ On an M1 Max, from asking until the first command has answered:
 
 | | half of them within | 95% within |
 |---|---:|---:|
-| a simulated hut | 0.10 ms | 0.17 ms |
-| real Linux, and a machine was waiting | 2.4 ms | 3.6 ms |
-| real Linux, and the machine had to be made | 13 ms | 14 ms |
-| a simulated hut with 20 files becomes Linux and runs Python | 16 ms | 19 ms |
-| a sleeping hut wakes up, with its memory | 75 ms | 110 ms |
-| a copy of a running hut, with a Python program of some 40 MB in it | 307 ms | 434 ms |
-| 100 simulated huts at once | 6.3 ms | 11 ms |
-| 100 real Linux huts at once | 225 ms | 301 ms |
+| a simulated hut | 0.10 ms | 0.16 ms |
+| real Linux, and a machine was waiting | 2.4 ms | 3.2 ms |
+| real Linux, and the machine had to be made | 14 ms | 16 ms |
+| a simulated hut with 20 files becomes Linux and runs Python | 17 ms | 19 ms |
+| a sleeping hut wakes up, with its memory | 104 ms | 115 ms |
+| a copy of a running hut, with a Python program of some 40 MB in it | 327 ms | 352 ms |
+| 100 simulated huts at once | 6.2 ms | 11 ms |
+| 100 real Linux huts at once | 202 ms | 252 ms |
 
-After that a command takes 0.08 ms in the simulation. In Linux, bash takes 2.5 ms, Python 7.0 ms and Node 16 ms.
+After that a command takes 0.08 ms in the simulation. In Linux, bash takes 2.2 ms, Python some 10 ms and Node 18 ms.
 
 Hosted sandboxes, measured over the internet by others: boat takes 1.1 s and Agent37 2.1 s ([aisandboxbench](https://aisandboxbench.com), read on 31 December 2026). With 100 at once it is 7.2 s and 4.2 s, and 0.04 s for the fastest, Kedge ([ComputeSDK](https://www.computesdk.com/benchmarks/sandboxes/burst-tti), 25 December 2026). Bloodhut has no internet in between here, so this is not a fair race yet.
 
-`bench/speed.py` measures this over HTTP on the same computer, and `bench/memory.py` the memory. A hut takes 7 to 13 KB while it is simulated, some 21 MB as Linux after one command, and nothing but disk while it sleeps.
+`bench/speed.py` measures this over HTTP on the same computer, and `bench/memory.py` the memory. A hut takes 12 KB while it is simulated, 21 MB as Linux after one command, and nothing but disk while it sleeps.
 
 ## How it works
 

@@ -1,105 +1,105 @@
 {
- "load before": 11.04150390625,
+ "load before": 3.9814453125,
  "simulated: new hut + first command": {
-  "median": 0.104,
-  "p95": 0.169,
-  "min": 0.093,
-  "max": 3.269,
+  "median": 0.103,
+  "p95": 0.163,
+  "min": 0.078,
+  "max": 3.33,
   "n": 400
  },
  "simulated: next command": {
-  "median": 0.082,
-  "p95": 0.091,
-  "min": 0.071,
-  "max": 0.191,
+  "median": 0.081,
+  "p95": 0.094,
+  "min": 0.062,
+  "max": 0.214,
   "n": 1000
  },
  "Linux: new hut + first command, a machine was waiting": {
-  "median": 2.357,
-  "p95": 3.625,
-  "min": 2.155,
-  "max": 4.282,
+  "median": 2.406,
+  "p95": 3.179,
+  "min": 2.157,
+  "max": 4.125,
   "n": 40
  },
  "Linux: the same, a machine had to be made": {
-  "median": 13.305,
-  "p95": 14.429,
-  "min": 2.339,
-  "max": 14.744,
+  "median": 14.087,
+  "p95": 16.031,
+  "min": 2.333,
+  "max": 16.485,
   "n": 20
  },
  "from simulated to Linux, with 20 files, and run Python": {
-  "median": 15.738,
-  "p95": 18.927,
-  "min": 13.346,
-  "max": 19.407,
+  "median": 16.735,
+  "p95": 19.492,
+  "min": 13.876,
+  "max": 20.653,
   "n": 30
  },
  "Linux: bash": {
-  "median": 2.48,
-  "p95": 3.468,
-  "min": 1.341,
-  "max": 5.665,
+  "median": 2.2,
+  "p95": 3.878,
+  "min": 1.761,
+  "max": 4.188,
   "n": 40
  },
  "Linux: Python starts": {
-  "median": 6.993,
-  "p95": 8.698,
-  "min": 6.803,
-  "max": 8.956,
+  "median": 9.814,
+  "p95": 14.39,
+  "min": 8.037,
+  "max": 18.663,
   "n": 40
  },
  "Linux: Node starts": {
-  "median": 16.094,
-  "p95": 19.021,
-  "min": 13.621,
-  "max": 20.325,
+  "median": 17.645,
+  "p95": 19.769,
+  "min": 13.996,
+  "max": 21.436,
   "n": 40
  },
  "Linux: git": {
-  "median": 1.936,
-  "p95": 3.982,
-  "min": 1.801,
-  "max": 4.12,
+  "median": 2.389,
+  "p95": 2.752,
+  "min": 2.034,
+  "max": 4.333,
   "n": 40
  },
  "Linux: copy of a running hut + first command": {
-  "median": 307.26,
-  "p95": 434.279,
-  "min": 276.622,
-  "max": 462.657,
+  "median": 327.486,
+  "p95": 352.178,
+  "min": 291.101,
+  "max": 362.771,
   "n": 20
  },
  "Linux: asleep, and awake + first command": {
-  "median": 6.61,
-  "p95": 76.135,
-  "min": 4.52,
-  "max": 105.299,
+  "median": 103.809,
+  "p95": 115.0,
+  "min": 73.245,
+  "max": 115.177,
   "n": 15
  },
  "100 at once, simulated: new hut + first command": {
-  "median": 6.273,
-  "p95": 10.9,
-  "min": 0.168,
-  "max": 13.428,
+  "median": 6.244,
+  "p95": 11.083,
+  "min": 0.218,
+  "max": 12.992,
   "n": 300
  },
  "100 at once, simulated: until the last": [
-  10.6,
-  9.8,
-  13.1
+  12.0,
+  13.3,
+  11.8
  ],
  "100 at once, Linux: new hut + first command": {
-  "median": 224.792,
-  "p95": 301.424,
-  "min": 4.963,
-  "max": 317.338,
+  "median": 202.102,
+  "p95": 252.043,
+  "min": 3.791,
+  "max": 262.195,
   "n": 300
  },
  "100 at once, Linux: until the last": [
-  323.4,
-  267.5,
-  255.2
+  261.2,
+  252.5,
+  259.8
  ],
- "load after": 8.849609375
+ "load after": 3.328125
 }
