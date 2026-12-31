@@ -6,9 +6,10 @@ give another answer.
 
   python3 tests/same.py made 600 [seed]     scripts put together at random
   python3 tests/same.py patterns 600 [seed] random patterns for grep, sed and awk
+  python3 tests/same.py numbers 600 [seed]  how awk, jq, printf, sort and bash read and write numbers
   python3 tests/same.py big 600 [seed]      long lines, long lists and deep nesting
   python3 tests/same.py cases FOLDER        the cases of bloodkit (parity/cases)
-  python3 tests/same.py list                commands as agents write them (tests/agent.txt)
+  python3 tests/same.py list                commands as agents write them (tests/agent.txt), and rare ones (tests/rare.txt)
 """
 import collections, glob, http.client, json, os, random, sys, threading, time, urllib.parse
 PORT = int(os.environ.get('PORT', 7474)); THREADS = int(os.environ.get('THREADS', 6)); LIMIT = float(os.environ.get('LIMIT', 55))
@@ -38,6 +39,7 @@ def both(files, script):
     else:
         for p, c in files.items(): call('PUT', f'/huts/{local.linux}/files?path=' + urllib.parse.quote(p), c.encode())
     b = call('POST', f'/huts/{local.linux}/run', {'cmd': script, 'timeout_ms': 10000}); fb = call('POST', f'/huts/{local.linux}/run', {'cmd': LOOK})['out']
+    if 'error' in b: return 'error', {'Linux': b['error']}, None
     pick = lambda r, f: {'code': r['code'], 'out': r['out'], 'err': r['err'], 'cwd': r['cwd'], 'files': f}
     return None, pick(a, fa), pick(b, fb)
 def loose(x): return {**x, 'out': '\n'.join(sorted(x['out'].split('\n')))}
@@ -72,7 +74,7 @@ def go(cases, name):
     return n['wrong']
 
 # Scripts at random, from what the simulation says it can do.
-W = ['alpha', 'beta', 'Gamma', 'delta', 'a b', 'x-1', 'foo.bar', '10', '9', '-3', '007', '', 'Alpha', 'beta2', 'a,b,c', 'k=v', 'TODO fix', '\tTab', '  lead', 'trail  ', '1.5', '2e3', '%d', '\\n', '$x', '*', '[z]', '"q"', "it's", '#c', '/p/q']
+W = ['alpha', 'beta', 'Gamma', 'delta', 'a b', 'x-1', 'foo.bar', '10', '9', '-3', '007', '', 'Alpha', 'beta2', 'a,b,c', 'k=v', 'TODO fix', '\tTab', '  lead', 'trail  ', '1.5', '2e3', '+5', '-0.5', '1.50', '9007199254740993', '9007199254740992', '12a', '%d', '\\n', '$x', '*', '[z]', '"q"', "it's", '#c', '/p/q']
 U = ['é', 'Ünïcode', '日本', '🙂 ok', 'naïve café']
 def text(r, uni):
     n = r.choice([0, 1, 2, 3, 5, 8, 12]); w = W + (U if uni else []); sep = r.choice([' ', ',', ':', '\t', '  '])
@@ -122,6 +124,19 @@ def big(n, seed):
     for i in range(n):
         r = random.Random(seed * 11_000_027 + i); k = r.choice([50, 500, 1900, 2100, 4097, 9000, 10001, 20000, 70000]); line = ''.join(r.choice(['foo', 'a', 'b', ' ', 'bar', '1']) for _ in range(k // 2)); many = '\n'.join(r.choice(['a', 'b 2', 'foo', '10', '9', 'x y z']) for _ in range(k)) + '\n'
         yield {'l': line + '\n', 'm': many, 's/n': many[:300]}, r.choice([lambda: "grep -o 'foo.*bar' l | wc -c", lambda: "grep -c 'a.*b.*foo' l", lambda: "sed 's/a.*b/X/' l | wc -c", lambda: "sed 's/foo/X/g' l | md5sum", lambda: "grep -o foo l | wc -l", lambda: 'for i in {1..%d}; do echo $i; done | tail -1' % k, lambda: 'echo {1..%d} | wc -w' % k, lambda: 'seq %d | tail -1' % k, lambda: "printf 'x%%.0s' {1..%d} | wc -c" % k, lambda: "printf '%%s\\n' $(cat m) | sort | uniq -c", lambda: 'sort m | uniq -c | sort -rn', lambda: 'sort -n m | md5sum', lambda: "awk '{s+=$2} END{print s, NR}' m", lambda: 'wc m; wc l', lambda: 'x=$(cat l); echo ${#x}', lambda: 'x=$(cat m); echo "$x" | tail -2', lambda: 'head -c %d l | wc -c' % (k // 3), lambda: 'tail -c %d l | md5sum' % (k // 3), lambda: 'tac m | head -2', lambda: 'cut -c1-20 l; cut -d" " -f2 m | sort -u', lambda: "tr a-z A-Z < l | md5sum", lambda: 'i=0; while [ $i -lt %d ]; do i=$((i+1)); done; echo $i' % k, lambda: 'while read -r a; do echo "$a"; done < m | md5sum', lambda: 'cat m m m m > n; wc -l n; rm m', lambda: "printf '%%%dd' 7 | wc -c" % k, lambda: "printf '%%.%df' 1.5" % (k % 40), lambda: 'mkdir -p %s && find . -type d | wc -l' % '/'.join('d%d' % j for j in range(k % 60)), lambda: 'for i in $(seq %d); do echo $i > s/f$i; done; ls s | wc -l; cat s/* | md5sum' % (k % 700), lambda: 'cat m | xargs -n 3 | md5sum', lambda: 'cat m | xargs | wc -c', lambda: 'base64 l | md5sum', lambda: 'base64 -w 0 l | base64 -d | md5sum', lambda: 'grep -n foo m | tail -1; grep -v a m | wc -l', lambda: "sed -n '$p' m; sed -n '%d,+2p' m" % (k // 2), lambda: 'nl m | tail -1; cat -n m | tail -1', lambda: 'paste -sd, m | md5sum', lambda: 'rev l | md5sum', lambda: "jq -n '[range(%d)] | length'" % k, lambda: 'v=abc; echo "${v:%d:%d}"' % (r.randint(-4, 4), r.randint(-4, 4)), lambda: 'f() { [ $1 -gt 0 ] && f $(($1-1)) || echo end; }; f %d' % (k % 90), lambda: 'echo $((2**%d))' % r.randint(0, 70), lambda: 'a=(); for i in {1..%d}; do a+=($i); done; echo ${#a[@]} ${a[-1]}' % (k % 3000), lambda: 'x=ab; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do x=$x$x; done; echo ${#x}; echo "$x" | md5sum'])()
+def number(r):
+    k = r.random(); x = str(r.randint(0, r.choice([9, 99, 9999, 10**6, 10**9, 10**15, 10**16, 10**19, 10**22])))
+    if k < .35: pass
+    elif k < .7: x += '.' + str(r.randint(0, 10 ** r.randint(1, 9))).zfill(r.randint(1, 9))
+    elif k < .8: x = '0.' + '0' * r.randint(0, 7) + str(r.randint(1, 999))
+    elif k < .88: x = str(r.randint(1, 99)) + 'e' + str(r.randint(-8, 22))
+    elif k < .94: x = str(r.choice([0, 1, 2, 3, 7, 10, 100, 1000, 0.1, 0.2, 0.5, 1.1, 2.5]))
+    return ('-' if r.random() < .15 else '') + x
+def numbers(n, seed):
+    for i in range(n):
+        r = random.Random(seed * 13_000_027 + i); num = lambda: number(r); a, b, c = num(), num(), num(); op = r.choice(['+', '-', '*', '/', '%', '^', '<', '==']); f = r.choice(['%d', '%i', '%s', '%f', '%.2f', '%.0f', '%5.1f', '%e', '%.3e', '%g', '%.10g', '%x', '%o', '%05d', '%-8d|', '%c', '%+d', '%.3s'])
+        rows = '\n'.join(num() + ' ' + num() for _ in range(r.randint(1, 5))) + '\n'; j = json.dumps
+        yield {'n': rows, 'j': '{"a":%s,"b":[%s,%s],"id":%s,"s":"%s"}\n' % (a.lstrip('0') if a.startswith('0') and a[1:2].isdigit() else a, b, c, num(), num())}, r.choice([lambda: "awk 'BEGIN{print %s, %s}'" % (a, b), lambda: "awk 'BEGIN{print (%s) %s (%s)}'" % (a, op, b), lambda: "awk '{print $1+$2, $1*$2, $1-$2}' n", lambda: "awk '{s+=$1} END{print s, s/NR}' n", lambda: "awk 'BEGIN{printf \"%s\\n\", %s}'" % (f, a), lambda: "awk '{printf \"%%.2f %%d\\n\", $1, $2}' n", lambda: "awk '$1>$2' n", lambda: "awk '{print int($1), sqrt($2*$2)}' n", lambda: "awk '{if($1==$2) print \"eq\"; else print ($1<$2), $1\"\" < $2\"\"}' n", lambda: "awk '{m=$1>m?$1:m} END{print m}' n", lambda: "awk '{print $1/3}' n", lambda: "awk '{x=x $1; print length($1), substr($1,2)}' n", lambda: "jq . j", lambda: "jq -c .b j", lambda: "jq .id j", lambda: "jq '.a+.b[0]' j", lambda: "jq '.a*.b[1]' j", lambda: "jq '.b|add' j", lambda: "jq '.b|add/length' j", lambda: "jq '.b|sort,min,max' j", lambda: "jq '.a|floor' j", lambda: "jq '.s|tonumber' j", lambda: "jq '.a|tostring' j", lambda: "jq '.a>.b[0], .a==.b[1]' j", lambda: "jq -n '%s %s %s'" % (a.lstrip('-') , r.choice('+-*/'), b.lstrip('-')), lambda: "jq '.a/3' j", lambda: "jq '.b[0] % 7' j", lambda: "sort -n n", lambda: "sort -k2,2n n", lambda: "sort -rn n | head -1", lambda: "printf '%s\\n' %s" % (f, a), lambda: "printf '%%.3f %%d\\n' %s %s" % (b, r.randint(-10**6, 10**6)), lambda: 'echo $((%s))' % ' '.join([str(r.randint(-10**r.randint(1, 18), 10**r.randint(1, 18))), r.choice(['+', '-', '*', '/', '%', '&', '|', '^', '<<', '>>', '**', '<', '==', '&&', '||']), str(r.randint(0, 70))]), lambda: 'x=%s; [ "$x" -gt 5 ] && echo gt; [[ $x -lt 5 ]] && echo lt; echo $?' % r.choice([a.split('.')[0].split('e')[0], '08', '0x10', '']), lambda: 'seq %d %d | tail -1' % (r.randint(-5, 5), r.randint(-5, 3000)), lambda: "cut -d' ' -f1 n | paste -sd+ | tr -d '\\n' | wc -c", lambda: "wc -c n; head -c %d n" % r.randint(0, 9), lambda: "awk -v x=%s 'BEGIN{print x, x+0, x*2}'" % a, lambda: "awk 'BEGIN{x=\"%s\"; print x+0, -x, x==%s}'" % (a, a), lambda: "awk '{a[$1]=$2; n++} END{print n, length(a)}' n", lambda: "grep -c '^-' n; grep -Eo '[0-9]+' n | sort -n | uniq -c | sort -rn | head -3"])()
 def cases(folder):
     for f in sorted(glob.glob(folder + '/*.json')):
         d = json.load(open(f)); base = d.get('files', {}) if isinstance(d, dict) else {}
@@ -132,9 +147,9 @@ def cases(folder):
 if __name__ == '__main__':
     what = sys.argv[1]
     if what == 'made': sys.exit(1 if go(made(int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 1), 'made') else 0)
-    if what in ('patterns', 'big'): sys.exit(1 if go({'patterns': patterns, 'big': big}[what](int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 1), what) else 0)
+    if what in ('patterns', 'big', 'numbers'): sys.exit(1 if go({'patterns': patterns, 'big': big, 'numbers': numbers}[what](int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 1), what) else 0)
     if what == 'cases': sys.exit(1 if go(cases(sys.argv[2]), 'cases') else 0)
     if what == 'list':
-        L = [l.rstrip('\n') for l in open(os.path.join(os.path.dirname(__file__), 'agent.txt')) if l.strip() and not l.startswith('#')]
+        L = [l.rstrip('\n') for f in ('agent.txt', 'rare.txt') for l in open(os.path.join(os.path.dirname(__file__), f)) if l.strip() and not l.startswith('#')]
         r = random.Random(5); files = {f: text(r, False) for f in F}; files.update({'package.json': '{\n  "name": "app",\n  "version": "1.2.0",\n  "scripts": {"test": "jest", "build": "tsc"}\n}\n', 'src/index.ts': 'import { a } from "./a";\n// TODO: tidy\nexport function main() {\n  return a(1);\n}\n', 'src/a.ts': 'export const a = (n: number) => n + 1; // TODO\n', 'README.md': '# App\n\nRun `npm test`.\n'})
         sys.exit(1 if go(((files, l.replace('\\n', '\n') if '<<' in l and '<<<' not in l else l) for l in L), 'list') else 0)

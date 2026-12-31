@@ -51,6 +51,10 @@ pub shareable service Yard {
     /// Waits until nobody else is changing this hut, and gives it. End with `leave`.
     fn enter(id: str) -> Option<Hut>
     fn leave(id: str)
+    /// The hut as it is now, without waiting.
+    fn look(id: str) -> Option<Hut>
+    /// Somebody tried something with it, so it isn't looked at again for a while.
+    fn touch(id: str)
     fn keep(h: Hut)
     fn drop(id: str)
     /// Adds to what happened in a simulated hut.
@@ -87,6 +91,7 @@ pub layer Yard.Here: Yard needs { std.sys.Clock } {
     let book: Shared<Mutex<Book>> = std.sync.Shared.new_mutex<Book>(Book {})
 
     fn enter(id: str) -> Option<Hut> {
+        let pause: u64 = 50_000
         loop {
             let r = std.sync.Shared.with_mutex(book, { mut b =>
                 if b.busy.contains(id) { (false, Option<Hut>.None) } else {
@@ -96,8 +101,15 @@ pub layer Yard.Here: Yard needs { std.sys.Clock } {
                 }
             })
             if r.0 { return r.1 }
-            std.sys.Clock.sleep(std.time.nanos(100_000))
+            std.sys.Clock.sleep(std.time.nanos(pause))
+            // Up to 5 ms: a hut can be busy for long, when it moves.
+            pause = std.num.min(pause + pause / 4, 5_000_000)
         }
+    }
+    fn look(id: str) -> Option<Hut> { std.sync.Shared.with_mutex(book, { b => b.huts.lookup(id) }) }
+    fn touch(id: str) {
+        let now = std.sys.Clock.now() / 1_000_000
+        std.sync.Shared.with_mutex(book, { mut b => { let _ = b.huts.modify(id, { mut h => h.used = now }) } })
     }
     fn leave(id: str) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.busy.remove(id) } }) }
     fn keep(h: Hut) {

@@ -27,6 +27,14 @@ pub struct Vfs {
     /// A command wrote an error message, and nobody looked yet where it went.
     complained: bool = false
     before: Option<Before> = .None
+    /// Files that a redirect has open for writing around what runs now.
+    open_outs: Vec<str> = []
+    /// The same for reading. Linux reads those bit by bit, and here they are read at once.
+    open_ins: Vec<str> = []
+    /// What the commands of a pipe use: in the stages that are done, and in the one that runs now.
+    piped: Vec<Use> = []
+    piping: Vec<Use> = []
+    pipes: u64 = 0
     /// The time of this run, and when each file, folder and link last changed.
     clock: i64 = 0
     times: Map<str, i64> = Map.new<str, i64>()

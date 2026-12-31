@@ -41,7 +41,7 @@ priv fn awk_to_num(v: AwkVal) -> f64 {
 priv fn awk_to_str(v: AwkVal) -> str {
     match v {
         AwkVal.Uninit => ""
-        AwkVal.Num { val } => fmt_f64_clean(val)
+        AwkVal.Num { val } => awk_text(val)
         AwkVal.Str { text } => text.clone()
         AwkVal.NumStr { text, .. } => text.clone()
     }
@@ -1894,13 +1894,16 @@ priv fn awk_format_printf(vals: Vec<AwkVal>) -> str {
                 _ => s
             }
         } else if spec == 'd' || spec == 'i' {
-            let iv = std.f64.trunc(awk_to_num(val)).to_i64()
-            let s = std.text.show(iv)
-            if iv >= 0 && plus_sign { "+${s}" } else if iv >= 0 && space_sign { " ${s}" } else { s }
+            let iv = std.f64.trunc(awk_to_num(val))
+            let s = whole_text(iv)
+            if iv >= 0.0 && plus_sign { "+${s}" } else if iv >= 0.0 && space_sign { " ${s}" } else { s }
         } else if spec == 'u' {
             let iv = std.f64.trunc(awk_to_num(val)).to_i64()
             let uv = if iv < 0 { 0 } else { iv.to_u64() }
             std.text.show(uv)
+        } else if (spec == 'x' || spec == 'X' || spec == 'o') && (awk_to_num(val) < 0.0 || awk_to_num(val) > 9.0e15) {
+            // For Bloodhut: awk writes what doesn't fit in a plain way.
+            awk_text(awk_to_num(val))
         } else if spec == 'x' || spec == 'X' {
             let iv = std.f64.trunc(awk_to_num(val)).to_i64()
             let uv = if iv < 0 { 0 } else { iv.to_u64() }
@@ -1912,7 +1915,7 @@ priv fn awk_format_printf(vals: Vec<AwkVal>) -> str {
         } else if spec == 'f' || spec == 'F' {
             let fv = awk_to_num(val)
             let p = prec_opt ?? 6
-            let s = std.text.fmt_f64_fixed(fv, p)
+            let s = std.text.fmt_f64_fixed_ties_even(fv, p)
             if fv >= 0.0 && plus_sign { "+${s}" } else if fv >= 0.0 && space_sign { " ${s}" } else { s }
         } else if spec == 'e' || spec == 'E' {
             let fv = awk_to_num(val)

@@ -1,0 +1,156 @@
+# Scripts where a simulation easily says something else than Linux. One on a line; \n is a new line where there is a <<.
+ls > list; cat list
+ls | sort > list; cat list
+find . -type f > files; sort files > sorted; mv sorted files; head -3 files
+printf '3\n1\n2\n' > n; sort n > n; cat n; echo "[$(wc -c < n)]"
+printf '3\n1\n2\n' > n; sort < n > n; wc -c n
+printf '3\n1\n2\n' > n; cat n >> n; wc -l n
+printf '3\n1\n2\n' > n; cat n | sort > n; wc -l < n > /dev/null; echo done
+printf 'a\nb\n' > n; grep -r a . > out; wc -l < out
+printf 'a\nb\n' > n; { cat n; echo c; } > m; cat m; { cat m; echo d; } >> m; tail -1 m
+mkdir d; { cd d; echo x; } > f; ls; ls d
+f=one; { f=two; echo x; } > $f; ls one two 2>/dev/null
+for i in 1 2; do echo $i; done > a1 2> a2; wc -c a1 a2
+for i in 1 2; do ls | wc -l; done > a1; cat a1
+echo hi > a1 > a2; wc -c a1 a2
+echo hi > a1 2> a1; cat a1
+echo x > $(echo a1); echo y >> $(echo a1); cat a1
+i=0; echo x > f$((i++)); echo $i; ls f0
+echo hi > nodir/x 2> /dev/null; echo $?
+echo one > o; cat o - < o
+wc -l < package.json; wc -l package.json | cut -d' ' -f1
+echo "$(< package.json)" | head -2
+x=$(<README.md); echo "${#x}"
+set -e; false; echo no
+set -e; false || true; echo yes
+set -e; false && true; echo yes
+set -e; true && false; echo no
+set -e; if false; then echo a; else echo b; fi; echo c
+set -e; for i in 1 2; do [ $i = 2 ]; echo $i; done; echo end
+set -e; for i in 1 2; do [ $i = 2 ] && echo $i; done; echo end
+set -e; f() { false; echo in; }; f || echo out; echo end
+set -e; f() { false; echo in; }; if f; then echo t; fi; echo end
+set -e; f() { false; echo in; }; f; echo end
+set -e; x=$(false; echo hi); echo "$x"
+set -e; x=$(false); echo "after"
+set -e; { false && true; }; echo yes
+set -e; (false; echo in) || echo out; echo end
+set -e; (exit 3); echo no
+set -e; ! true; echo yes
+set -e; while false; do :; done; echo end; grep -q nothing README.md; echo no
+set -eu; echo ${nothing}; echo no
+set -e; false | true; echo yes; true | false; echo no
+set -eo pipefail; false | true; echo no
+set -e; [ -f nope ] && echo a; echo b
+mkdir d; touch d/a; cp -r d/. e; ls e
+mkdir d; touch d/a; cp -r d e; cp -r d e; ls -R e
+mkdir d; touch d/a; cp -r d/ e; ls -R e
+mkdir d; touch d/a; mv d/ e; ls -R e
+echo a > a; cp a nope/; echo $?; ls nope
+echo a > a; cp a nope/ 2> /dev/null; echo $?; ls
+echo a > a; mkdir d; cp a d/; cp a d/b; ls d
+echo a > a; mv a a 2> /dev/null; echo $?; ls
+mkdir -p d/e; touch d/e/f; rm -r d/; ls d 2> /dev/null; echo $?
+mkdir d; touch d/a; ln -s d l; rm -r l/ 2> /dev/null; ls; ls d
+mkdir d; touch d/a; ln -s d l; rm -r l; ls; ls d
+mkdir d; touch d/a; ln -s d l; cp -r l m; ls; readlink m
+echo a > a; ln -s a l; cp l m; readlink m; cat m
+echo a > a; ln -s a l; mv l m; readlink m; cat m
+echo a > a; ln -s a l; echo b > l; cat a; readlink l
+echo a > a; ln -s a l; sed -i s/a/z/ l; cat a l; readlink l
+echo a > a; ln -s a l; touch l; ls -1
+echo a > a; ln a b; echo c > a; cat b
+mkdir d; ln -s d l; cd l; pwd; cd ..; pwd
+mkdir d; ln -s d l; cd l; pwd -P
+mkdir d; ln -s d l; ln -s x l; ls -R | head; readlink l
+mkdir d; echo a > d/a; ln -s d l; grep -r a l | sort; grep -r a . | sort
+mkdir d; echo a > d/a; ln -s d l; find . | sort; find l; find l/
+mkdir d; echo a > d/a; ln -s d l; ls l; ls -d l; ls -R | sort
+mkdir d; touch d/x; find d/ | sort; find d/. | sort; find ./d | sort
+mkdir d; echo a > d/x; grep -r a d/ ; grep -r a ./d; grep -r a d
+grep -r name package.json; grep name package.json src 2> /dev/null; echo $?
+grep a nope.txt package.json 2> /dev/null | head -2; echo $?
+printf 'b\na\n' > a; { head -1; sort; } < a
+printf 'b\na\n' > a; { read x; sort; echo "$x"; } < a
+printf 'c\nb\na\n' > a; { read x; cat; } < a
+printf 'c\nb\na\n' > a; { grep -m1 c; cat; } < a
+printf 'c\nb\na\n' > a; { sort; cat; } < a
+printf 'c\nb\na\n' | { head -1; cat; } | wc -l > /dev/null; echo ok
+printf 'c\nb\na\n' > a; while read x; do echo "$x"; cat; done < a
+printf 'a\nb\n' > a; while read x; do grep -c "$x" a; done < a
+printf 'a\nb\n' > a; while read x; do wc -l; done < a
+printf 'a\nb\n' | while read x; do echo $x >> out; done; cat out
+printf 'a\nb\n' > l; for x in $(cat l); do echo $x | tee $x > $x.2; done; cat a b a.2 b.2
+echo hello | sed 's/hello/\U&/'
+echo hello | sed 's/\(h\)\(.*\)/\u\1\2/'
+echo hello world | sed 's/\w*/\u&/g'
+echo 'a.b' | sed 's/a\.b/x\ty/'
+echo 'a b' | sed 's/ /\n/'
+printf 'a\tb\n' | sed 's/\t/-/'
+printf 'a\tb\n' | grep -c 'a\tb'
+printf 'a1b\n' | grep -c 'a\db'
+echo 'a-b' | grep -o 'a\-b'
+echo 'a/b' | sed 's/\//-/; s/-/\//'
+echo 'x[1]' | sed 's/\[1\]/(1)/'
+echo 'x\y' | sed 's/[\]/-/'
+echo 'a]b' | sed 's/[]]/-/'
+echo 'aXb' | sed 's/x/-/I; s/A/B/i'
+declare -A m; m[one]=1; m[two]=2; m[three]=3; for k in "${!m[@]}"; do echo $k; done
+declare -A m; m[one]=1; m[two]=2; m[three]=3; echo "${m[@]}"; echo "${#m[@]}"
+declare -A m; m[one]=1; echo "${!m[@]}" "${m[@]}" "${m[one]}"
+x=abc; echo "${x/b/&&}" "${x/b/\&}" "${x//[ac]/<&>}"
+y='&'; x=abc; echo "${x/b/$y}" "${x/b/"$y"}"
+printf '[%s]\n' ${nope:-"a  b"}
+printf '[%s]\n' ${nope:-a  b}
+printf '[%s]\n' ${nope:-""} x
+printf '[%s]\n' "${nope:-"a  b"}"
+x=${nope:-"a  b"}; echo "$x"
+for i in 1 2; do for j in 1 2; do echo $i$j; break 5; done; done; echo end
+for i in 1 2; do for j in 1 2; do echo $i$j; continue 2; done; done; echo end
+f() { break; }; for i in 1 2; do f; echo $i; done
+printf -v 'a[2]' x; echo "${a[2]}"; printf -v b %03d 7; echo $b
+mkdir d; cd d nope; pwd
+cd; pwd
+cd ''; pwd
+mkdir d; cd d; rm -r ../d; ls; pwd
+mkdir d; cd d; rmdir ../d; cd ..; pwd
+mkdir -p a/b; cd a/b; mv ../../a ../../c; pwd; cd ..; pwd
+rm -rf /work/*; ls -A
+rm -rf . 2> /dev/null; echo $?; ls | wc -l
+touch 'a b' '-x'; ls; rm -- -x; rm 'a b'; ls | wc -l
+echo a > x; tee y < x; cat y | tee y z > /dev/null; wc -c z
+echo a | tee x | cat x - 2> /dev/null | wc -l > /dev/null; cat x
+test -s a.txt > a.txt; echo $?
+ls -d */ | head -3
+ls dir/ | head -2; ls dir/sub/
+cat dir 2> /dev/null; echo $?; wc -l dir 2> /dev/null; echo $?
+head -2 nope.txt 2> /dev/null; echo $?; sort nope.txt 2> /dev/null; echo $?; sed p nope.txt 2> /dev/null; echo $?; awk 1 nope.txt 2> /dev/null; echo $?
+ls nope 2> /dev/null; echo $?; ls nope package.json 2> /dev/null; echo $?
+echo a b c | { read x y; echo "$y $x"; }
+IFS=, read -r a b <<< "1,2,3"; echo "$a|$b"
+cat <<E > h; cat h\n$((1+2)) `echo x`\nE
+x=5; ((x+=2)); echo $x; ((x=0)) || echo zero
+echo {1..3}{a,b} {3..1} {a..c..2}
+case abc in a*) echo 1;;& *c) echo 2;; *) echo 3;; esac
+a=(1 2 3); unset 'a[1]'; echo "${a[@]}" "${!a[@]}" ${#a[@]}; a+=(4); echo "${a[@]:1:2}"
+shopt -s nullglob; echo *.none x; shopt -u nullglob; echo *.none
+echo "a  b" | tr -s ' ' '\n' | wc -l
+printf '%s\n' a b c | paste -sd, ; printf '%s\n' a b c d | paste - -
+printf '1 2\n3 4\n' | while IFS=' ' read a b; do echo $((a*b)); done
+seq 3 | xargs -n1 echo n; seq 3 | xargs; seq 3 | xargs -I{} echo "<{}>"
+trap 'echo bye' EXIT; echo hi
+echo hi; exit 3
+(exit 4); echo $?; bash -c 'exit 5'; echo $?
+exec 2>&1; ls nope; echo after
+set -x; echo hi
+echo a >&2; echo b
+sleep 0.01; echo slept
+date +%s > /dev/null; echo $?
+printf 'a\nb\n' > l; while read x; do echo "$x$x" > l; done < l; cat l
+printf 'a\nb\n' > l; while read x; do echo "$x$x" >> l2; done < l; cat l2; rm l; cat l2
+echo a > n; cat < $(echo b >> n; echo n) > m; cat n m
+{ echo a; test -s m && echo full; [ -s m ] && echo full; [[ -s m ]] && echo full; } > m; cat m
+echo a > x; ln -s x l; find -type f | sort; find . -name l; find l -type f
+x=3; while ((x--)); do echo $x; done > n; cat n; tac n > n2; paste n n2
+printf 'b\na\n' > a; sort a | tee a.sorted | head -1; cat a.sorted
+mkdir -p src/x; touch src/x/{1,2}; for f in src/x/*; do echo $f; done | while read f; do mv $f $f.bak; done; ls src/x

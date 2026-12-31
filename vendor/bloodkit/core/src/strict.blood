@@ -16,6 +16,12 @@ pub struct Before {
     dir_children: Map<str, Set<str>>
 }
 
+/// A file that a command in a pipe uses.
+pub struct Use {
+    path: str
+    writes: bool
+}
+
 /// This run has to happen in real Linux. The first reason is the one that counts.
 pub fn Vfs.leave(mut v: Vfs, why: str) {
     if v.strict && v.leaving is .None { v.leaving = .Some(why.clone()) }
@@ -27,6 +33,11 @@ pub fn Vfs.begin_run(mut v: Vfs, now: i64) {
     v.times_before.clear()
     v.leaving = .None
     v.complained = false
+    v.open_outs.clear()
+    v.open_ins.clear()
+    v.piped.clear()
+    v.piping.clear()
+    v.pipes = 0
     v.last_guard_error = .None
     v.clock = now
 }
@@ -136,6 +147,247 @@ fn ShellState.elsewhere(st: ShellState, path: str) -> bool {
         so_far = normalize_path(so_far, part)
     }
     false
+}
+
+/// Is this path a link, or somewhere in a folder that is one?
+pub fn Vfs.through_link(v: Vfs, path: str) -> bool {
+    for l in v.symlinks.keys_view() { if path == l || path.starts_with("$l/") { return true } }
+    false
+}
+
+/// Opens the files that a command writes to before it runs, as Linux does: `ls > list` finds `list`. Their names are kept,
+/// because the command can go to another folder.
+fn ShellState.open_outputs(mut st: ShellState, redirs: Vec<RedirKind>, mut names: Vec<str>) {
+    if !st.vfs.strict { return }
+    for r in redirs {
+        let fresh = r is RedirKind.Out { .. } || r is RedirKind.ErrOut { .. } || r is RedirKind.BothOut { .. }
+        let target: Option<Word> = match r {
+            RedirKind.Out { target } | RedirKind.Append { target } | RedirKind.ErrOut { target } | RedirKind.ErrAppend { target } | RedirKind.BothOut { target } | RedirKind.BothAppend { target } => .Some(target.clone())
+            _ => .None
+        }
+        let .Some(word) = target else { continue }
+        let complaint = ""
+        let stopped = false
+        let name = st.expand_word_single(word, mut complaint, mut stopped)
+        if stopped || complaint.len() > 0 { return st.vfs.leave("a strange file name") }
+        if name == "/dev/null" {
+            names.push(name)
+            continue
+        }
+        if name.len() == 0 || name.ends_with("/") || st.elsewhere(name) { return st.vfs.leave(name) }
+        let path = normalize_path(st.cwd, name)
+        if st.vfs.through_link(path) { return st.vfs.leave("writing through a link") }
+        if st.vfs.is_odd(path) { return st.vfs.leave("a file that isn't text") }
+        if one_of(path, st.vfs.open_outs) { return st.vfs.leave("a file that is written twice at once") }
+        // `sort < a > a` reads a file that is empty by then.
+        if one_of(path, st.vfs.open_ins) { return st.vfs.leave("a file that is read and written at once") }
+        if st.vfs.clash(path, true) { return st.vfs.leave("a pipe that reads and writes one file") }
+        if !(if fresh { st.truncate_vfs_file(path) } else { st.touch_vfs_file(path) }) { return st.vfs.leave("a file that can't be written") }
+        st.vfs.open_outs.push(path.clone())
+        names.push(path)
+    }
+}
+
+/// The command is done. What it said goes to these files next.
+fn ShellState.close_outputs(mut st: ShellState, names: Vec<str>) {
+    if !st.vfs.strict { return }
+    for name in names {
+        if name == "/dev/null" { continue }
+        if !st.vfs.open_outs.is_empty() { st.vfs.open_outs.truncate(st.vfs.open_outs.len() - 1) }
+        if !st.vfs.is_file(name) { st.vfs.leave("a file that is gone while it is written") }
+    }
+}
+
+/// All commands of a pipe run at once. If a later one writes a file that an earlier one uses, or reads one that it writes,
+/// what happens depends on who is first. Notes this use, and tells if it is such a one.
+fn Vfs.clash(mut v: Vfs, path: str, writes: bool) -> bool {
+    if v.pipes == 0 { return false }
+    v.piping.push(Use { path: path.clone(), writes })
+    if v.piped.len() > 1000 { return true }
+    for u in v.piped {
+        if !u.writes && !writes { continue }
+        if u.path == path || u.path.starts_with("$path/") || path.starts_with("${u.path}/") { return true }
+    }
+    false
+}
+
+/// What a pipe has to put back when it ends.
+struct Around {
+    piping: Vec<Use>
+    piped: u64
+}
+
+fn Vfs.begin_pipe(mut v: Vfs) -> Around {
+    if v.strict { v.pipes += 1 }
+    Around { piping: std.mem.replace(mut v.piping, []), piped: v.piped.len() }
+}
+
+fn Vfs.next_stage(mut v: Vfs) {
+    for u in std.mem.replace(mut v.piping, []) { v.piped.push(u.clone()) }
+}
+
+/// For a pipe around this one, all of this was one stage.
+fn Vfs.end_pipe(mut v: Vfs, around: Around) {
+    if !v.strict { return }
+    v.pipes -= 1
+    let all = around.piping.clone()
+    if v.pipes > 0 { for i in around.piped..v.piped.len() { all.push(v.piped[i].clone()) } }
+    v.piped.truncate(around.piped)
+    v.piping = all
+}
+
+/// A file that is read by a redirect.
+fn ShellState.reads(mut st: ShellState, path: str) {
+    if !st.vfs.strict { return }
+    if one_of(path, st.vfs.open_outs) || st.vfs.clash(path, false) { st.vfs.leave("a file that is read and written at once") }
+    st.vfs.open_ins.push(path.clone())
+}
+
+/// Does this command use a file that is being written by something around it or beside it?
+fn ShellState.clashes(mut st: ShellState, name: str, args: Vec<str>) -> Option<str> {
+    if st.vfs.open_outs.is_empty() && st.vfs.open_ins.is_empty() && st.vfs.pipes == 0 { return .None }
+    if one_of(name, ["echo", "printf", "true", "false", ":", "seq", "basename", "dirname", "set", "shift", "let", "read", "exit", "return", "break", "continue", "pwd", "tr", "unset", "getopts", "shopt"]) { return .None }
+    if !st.vfs.open_outs.is_empty() && (one_of("-empty", args) || name == "xargs" || one_of(name, ["grep", "egrep", "fgrep"]) && recursive(args)) { return .Some("a search while a file is written") }
+    let writes = one_of(name, ["tee", "cp", "mv", "rm", "mkdir", "touch", "ln", "rmdir"]) || name == "sed" && one_of("-i", args)
+    for a in args {
+        if a.len() == 0 { continue }
+        let path = normalize_path(st.cwd, a)
+        if one_of(path, st.vfs.open_outs) || writes && one_of(path, st.vfs.open_ins) { return .Some("a file that is read and written at once") }
+        if st.vfs.clash(path, writes) { return .Some("a pipe that reads and writes one file") }
+    }
+    .None
+}
+
+priv fn recursive(args: Vec<str>) -> bool {
+    for a in args { if a.len() > 1 && a.byte(0) == '-' && a.byte(1) != '-' && (a.contains("r") || a.contains("R")) { return true } }
+    false
+}
+
+/// Does this command read its input? With a file to read it doesn't. If in doubt, yes.
+fn takes_input(name: str, args: Vec<str>) -> bool {
+    let .Some(k) = known(name) else { return true }
+    if one_of(name, ["tr", "tee", "xargs", "mapfile", "readarray"]) { return true }
+    let texts = k.text
+    let options = true
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "-" { return true }
+        if options && a == "--" {
+            options = false
+            continue
+        }
+        if options && a.len() > 1 && a.byte(0) == '-' {
+            if k.numbers && only_digits(a[1..]) || a.byte(1) == '-' { continue }
+            for j in 1..a.len() {
+                if !has(k.values, a.byte(j)) { continue }
+                if j + 1 == a.len() { i += 1 }
+                if a.byte(j) == 'e' { texts = 0 }
+                break
+            }
+            continue
+        }
+        if texts == 0 { return false }
+        texts -= 1
+    }
+    true
+}
+
+/// After `set -e`, does the shell stop here? That is clear for a plain command at the top of a script, and for one that is
+/// a condition. For all others the rules are long.
+fn ShellState.errexit_unsure(st: ShellState, pl: Pipeline, in_cond: bool) -> bool {
+    if !st.opt_errexit || !st.vfs.strict { return false }
+    if st.nest > 1 && !in_cond || !st.functions.is_empty() { return true }
+    for c in pl.commands { if !(c is Command.Simple { .. }) { return true } }
+    false
+}
+
+/// The simulation keeps the names in an array in another order than bash.
+fn ShellState.no_order(mut st: ShellState, name: str) {
+    if st.vfs.strict && st.assoc_arrays.get_view(name) is .Some(m) && m.len() > 1 { st.vfs.leave("the order of an array with names") }
+}
+
+/// Is there something between quotes in the default of a variable that would be cut in pieces without them?
+fn quoted_default(op: ParamOp) -> bool {
+    let word: Option<Word> = match op {
+        ParamOp.DefaultUnsetOrEmpty { word } | ParamOp.DefaultUnset { word } | ParamOp.AssignUnsetOrEmpty { word } | ParamOp.AssignUnset { word } | ParamOp.AltSetNonEmpty { word } | ParamOp.AltSet { word } => .Some(word.clone())
+        _ => .None
+    }
+    let .Some(w) = word else { return false }
+    for p in w.parts {
+        match p {
+            WordPart.Literal { text, quoted } => if quoted && (text.len() == 0 || text.contains(" ") || text.contains("\t") || text.contains("\n") || text.contains("*") || text.contains("?") || text.contains("[")) { return true }
+            WordPart.Param { quoted, .. } | WordPart.CmdSub { quoted, .. } | WordPart.Arith { quoted, .. } => if quoted { return true }
+            WordPart.Tilde { .. } => return true
+        }
+    }
+    false
+}
+
+/// A backslash in a pattern before something that these tools have a meaning of their own for, or none.
+priv fn strange_escape(name: str, args: Vec<str>) -> bool {
+    if name == "fgrep" || name != "sed" && one_of("-F", args) { return false }
+    let fine = if name == "sed" { ".*[](){}+?|^$$\\/&\"ntwWsSbB<>123456789" } else { ".*[](){}+?|^$$\\wWsSbB<>" }
+    for a in args {
+        let inside = false
+        let i: u64 = 0
+        while i < a.len() {
+            let c = a.byte(i)
+            i += 1
+            if c == '\\' {
+                if inside || i == a.len() || !has(fine, a.byte(i)) { return true }
+                i += 1
+            } else if c == '[' {
+                if inside && i < a.len() && a.byte(i) == ':' {
+                    // The name of a kind of letters, up to its own end.
+                    while i < a.len() && a.byte(i) != ']' { i += 1 }
+                    i += 1
+                } else if !inside {
+                    inside = true
+                    if i < a.len() && a.byte(i) == '^' { i += 1 }
+                    if i < a.len() && a.byte(i) == ']' { i += 1 }
+                }
+            } else if c == ']' { inside = false }
+        }
+    }
+    false
+}
+
+/// Names of files that mean more than the simulation knows: a slash or a dot at the end, and links.
+fn ShellState.rare_name(st: ShellState, name: str, args: Vec<str>, a: str, last: bool) -> Option<str> {
+    if a.len() == 0 { return .Some("an empty name") }
+    let path = normalize_path(st.cwd, a)
+    let dir = st.vfs.is_dir(path)
+    let searches = one_of(name, ["grep", "egrep", "fgrep"]) && recursive(args)
+    if a.ends_with("/") {
+        let fine = dir && !st.vfs.through_link(path) && (one_of(name, ["ls", "cd", "rmdir", "rm"]) || last && one_of(name, ["cp", "mv"]) || searches && !a.ends_with("./")) || name == "mkdir"
+        if !fine { return .Some("$name with a slash at the end") }
+    }
+    let changes = one_of(name, ["cp", "mv", "rm", "rmdir", "ln", "touch", "tee", "mkdir"]) || name == "sed" && one_of("-i", args)
+    if changes {
+        if (a == "." || a == ".." || a.ends_with("/.") || a.ends_with("/..")) && !(last && one_of(name, ["cp", "mv"]) && (a == "." || a == "..")) { return .Some("$name with a dot at the end") }
+        if one_of(path, ROOMS) && !(last && one_of(name, ["cp", "mv"])) && name != "mkdir" { return .Some("$name of a whole folder") }
+        if name == "mkdir" { if st.vfs.through_link(path) { return .Some("a link") } } else if !st.vfs.symlinks.is_empty() && name != "ln" { return .Some("$name where there are links") }
+    }
+    if a.ends_with("/.") || a.ends_with("/..") { if name != "cd" { return .Some("$name with a dot at the end") } }
+    if name == "cd" && st.vfs.through_link(path) { return .Some("a folder that is a link") }
+    if name == "ls" && !st.vfs.symlinks.is_empty() && (st.vfs.through_link(path) || recursive(args)) { return .Some("ls with links") }
+    if searches && (!dir || !st.vfs.symlinks.is_empty()) { return .Some("grep -r with a file or a link") }
+    if !searches && dir && one_of(name, ["grep", "egrep", "fgrep", "sed", "awk", "gawk", "sort", "uniq", "cut", "paste", "tac", "rev", "nl", "base64", "jq", "head", "tail", "wc", "md5sum", "sha1sum", "sha256sum", "diff"]) { return .Some("$name of a folder") }
+    // What it says then, and the code it ends with, are different for each.
+    if !st.vfs.exists(path) && one_of(name, ["grep", "egrep", "fgrep", "sed", "awk", "gawk", "sort", "uniq", "cut", "paste", "tac", "rev", "nl", "base64", "jq", "diff", "md5sum", "sha1sum", "sha256sum"]) { return .Some("$name of a file that isn't there") }
+    .None
+}
+
+/// `ln` is only simple for a new link.
+fn ShellState.ln_unsure(st: ShellState, args: Vec<str>) -> bool {
+    let soft = false
+    let names: Vec<str> = []
+    for a in args { if a.len() > 1 && a.starts_with("-") { soft = soft || a.contains("s") } else { names.push(a.clone()) } }
+    if !soft || names.len() != 2 { return true }
+    let path = normalize_path(st.cwd, names[1])
+    names[1].ends_with("/") || names[1].ends_with(".") || names[0].ends_with("/") || st.vfs.exists(path) || st.vfs.through_link(path)
 }
 
 /// What the simulation knows about a command. It leaves for every option that isn't named here.
@@ -255,7 +507,12 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
             let step = if ns.len() > 2 { ns[1] } else { 1 }
             if ns.is_empty() || ns.len() > 3 || step == 0 || (ns[ns.len() - 1] - first) / step > 50_000 { return .Some("a long seq") }
         }
-        "cd" => if args.len() == 1 && args[0] == "-" { return .None }
+        "cd" => {
+            if args.len() != 1 { return .Some("cd with ${args.len()} names") }
+            if args[0] == "-" { return .None }
+        }
+        "break" | "continue" => if st.loop_depth == 0 || args.len() > 0 && (std.num.parse_u64(args[0]) ?? 1000) > st.loop_depth { return .Some("$name outside a loop") }
+        "ln" => if st.ln_unsure(args) { return .Some("ln that isn't plain") }
         // Two different programs can describe the same difference in different ways.
         "diff" => if !one_of("-q", args) && !one_of("-rq", args) && !one_of("-qr", args) { return .Some("diff") }
         "tr" => {
@@ -279,6 +536,14 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
             }
             if only && empty { return .Some("grep -o that can match nothing") }
         }
+        "jq" => {
+            if program_unsure(name, args) is .Some(why) { return .Some(why) }
+            if odd_numbers(stdin) { return .Some("a number that jq writes differently") }
+            for a in args {
+                if odd_numbers(a) || a.contains("/") && !a.contains("//") && st.vfs.read_bytes_view(normalize_path(st.cwd, a)) is .None { return .Some("a number that jq writes differently") }
+                if st.vfs.read_bytes_view(normalize_path(st.cwd, a)) is .Some(f) && odd_numbers(f.view_of()) { return .Some("a number that jq writes differently") }
+            }
+        }
         "cp" | "mv" => if st.onto_itself(args) { return .Some("$name onto itself") }
         "xargs" => {
             // Without -0, quotes in the input mean something.
@@ -290,10 +555,11 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
             if !zero && (stdin.contains("'") || stdin.contains("\"") || stdin.contains("\\")) { return .Some("xargs with quotes") }
         }
         "awk" | "gawk" if awk_unsure(args) => return .Some("awk with a rare separator or code")
-        "awk" | "gawk" | "sed" | "jq" => { if program_unsure(name, args) is .Some(why) { return .Some(why) } }
+        "awk" | "gawk" | "sed" => { if program_unsure(name, args) is .Some(why) { return .Some(why) } }
         _ => {}
     }
     if one_of(name, ["true", "false", ":", "echo", "printf", "test", "[", "find", "set", "shopt", "seq"]) { return .None }
+    if one_of(name, ["grep", "egrep", "sed"]) && strange_escape(name, args) { return .Some("a rare code in a pattern") }
     let texts = k.text
     let options = true
     let files: u64 = 0
@@ -338,6 +604,7 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
         if name == "awk" && a.contains("=") { continue }
         files += 1
         if st.elsewhere(a) { return .Some(a) }
+        if st.rare_name(name, args, a, i == args.len()) is .Some(why) { return .Some(why) }
         let path = normalize_path(st.cwd, a)
         if name == "ln" && a.contains("..") { return .Some("a link that goes up") }
         if one_of(name, ["cd", "touch", "mkdir", "rmdir", "rm", "ls", "mv", "cp", "realpath", "readlink", "ln", "sha256sum", "md5sum", "sha1sum"]) { continue }
@@ -461,7 +728,7 @@ priv fn echo_unsure(args: Vec<str>) -> bool {
 
 priv fn printf_unsure(args: Vec<str>) -> bool {
     if args.is_empty() { return true }
-    let f = if args[0] == "-v" { if args.len() < 3 { return true } else { args[2].clone() } } else { args[0].clone() }
+    let f = if args[0] == "-v" { if args.len() < 3 || args[1].contains("[") { return true } else { args[2].clone() } } else { args[0].clone() }
     if f.starts_with("-") { return true }
     let i: u64 = 0
     while i < f.len() {
@@ -478,6 +745,10 @@ priv fn printf_unsure(args: Vec<str>) -> bool {
             let dot = wide.find(".") ?? wide.len()
             if dot > 4 || (std.num.parse_u64(wide[std.num.min(dot + 1, wide.len())..]) ?? 0) > 15 { return true }
             if i == f.len() || !has("sdixXoc%f", f.byte(i)) { return true }
+            if f.byte(i) == 'f' {
+                let places = if dot < wide.len() { std.num.parse_u64(wide[dot + 1..]) ?? 0 } else { 6 }
+                for a in args { if a != f && a.len() > 0 && has("0123456789+-.", a.byte(0)) && (on_the_edge(a, places) || a.contains("e") || a.contains("E") || a.contains("x")) { return true } }
+            }
             i += 1
         }
     }
@@ -491,6 +762,7 @@ fn ShellState.test_unsure(st: ShellState, args: Vec<str>) -> Option<str> {
         let a: view str = args[i]
         if a.len() != 2 && a.len() != 3 || a.byte(0) != '-' { continue }
         if one_of(a, ["-nt", "-ot", "-ef"]) { return .Some("test $a") }
+        if a == "-s" && i + 1 < args.len() && one_of(normalize_path(st.cwd, args[i + 1]), st.vfs.open_outs) { return .Some("the size of a file that is being written") }
         if a.len() == 2 && has("txOGNkugpSbc", a.byte(1)) { return .Some("test $a") }
         if a.len() == 2 && has("efdsrwLh", a.byte(1)) && i + 1 < args.len() && args[i + 1] != "]" && st.elsewhere(args[i + 1]) { return .Some(args[i + 1].clone()) }
     }
@@ -498,6 +770,7 @@ fn ShellState.test_unsure(st: ShellState, args: Vec<str>) -> Option<str> {
 }
 
 fn ShellState.find_unsure(st: ShellState, args: Vec<str>) -> Option<str> {
+    if !st.vfs.symlinks.is_empty() { return .Some("find where there are links") }
     let i: u64 = 0
     let started = false
     while i < args.len() {
@@ -505,6 +778,7 @@ fn ShellState.find_unsure(st: ShellState, args: Vec<str>) -> Option<str> {
         i += 1
         if !started && !a.starts_with("-") && a != "!" && a != "(" {
             if st.elsewhere(a) { return .Some(a.to_owned()) }
+            if a.ends_with("/") || a.ends_with("/.") || a.ends_with("/..") { return .Some("find with a slash at the end") }
             continue
         }
         started = true
@@ -603,6 +877,7 @@ fn awk_unsure(args: Vec<str>) -> bool {
         for j in 0..a.len() {
             if a.byte(j) == '\\' && (j + 1 == a.len() || !has("nt\\/\".$()[]{}*+?|^", a.byte(j + 1)) && (j == 0 || a.byte(j - 1) != '\\')) { return true }
         }
+        if rare_format(a) || a.contains("log(") || a.contains("sqrt(-") { return true }
         if a.contains("split(") && a.contains(",/") || a.contains(", /") && a.contains("split(") || a.contains("match(") { return true }
     }
     false
@@ -706,6 +981,10 @@ pub fn ShellState.fresh(move vfs: Vfs, cwd: str, env: Vec<EnvEntry>, limits: San
 /// Runs a script, or leaves. Look at `vfs.leaving` afterwards.
 pub fn ShellState.run_strict(mut st: ShellState, script: str) -> CmdResult {
     let nothing = CmdResult { exit_code: 0, stdout: "", stderr: "" }
+    if outside("/", st.cwd) {
+        st.vfs.leave(st.cwd)
+        return nothing
+    }
     let tokens = tokenize(script) catch {
         LexError { message } => {
             st.vfs.leave(message)
@@ -722,7 +1001,177 @@ pub fn ShellState.run_strict(mut st: ShellState, script: str) -> CmdResult {
     if st.gate_limit_hit is .Some(why) { st.vfs.leave(why) }
     if st.stdout_truncated || st.stderr_truncated { st.vfs.leave("a lot of output") }
     if st.vfs.last_guard_error is .Some(e) { st.vfs.leave(e.message()) }
+    if !st.vfs.is_dir(st.cwd) { st.vfs.leave("a folder that is gone") }
     // What bloodkit says about itself is never what Linux would say.
     if res.stderr.contains("bloodkit: ") || res.stdout.contains("bloodkit: ") || res.stderr.starts_with("bash: ") { st.vfs.leave("an error message") }
     res
+}
+
+/// A whole number of any size, digit by digit.
+fn whole_text(x: f64) -> str {
+    let ax = std.f64.abs(x)
+    if ax < 9.0e18 { return std.text.show(std.f64.trunc(x).to_i64()) }
+    let bits = std.f64.to_bits(ax)
+    let m = (bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000
+    let digits: Vec<u64> = []
+    while m > 0 {
+        digits.push(m % 10)
+        m = m / 10
+    }
+    // What is left of the number is a power of two.
+    for _ in 0..((bits >> 52) & 0x7ff) - 1075 {
+        let carry: u64 = 0
+        for i in 0..digits.len() {
+            let d = digits[i] * 2 + carry
+            digits[i] = d % 10
+            carry = d / 10
+        }
+        if carry > 0 { digits.push(carry) }
+    }
+    let out = if x < 0.0 { "-" } else { "" }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push(std.text.show(digits[i]))
+    }
+    out
+}
+
+/// A number as awk prints it: whole numbers in full, and others with six digits that count.
+fn awk_text(x: f64) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    if std.f64.is_infinite(x) { return if x < 0.0 { "-inf" } else { "+inf" } }
+    if x == 0.0 { return "0" }
+    if std.f64.trunc(x) == x { return whole_text(x) }
+    let sci = std.text.fmt_f64_sci(x, 5)
+    let e = sci.find("e") ?? sci.len()
+    let power = std.num.parse_i64(if sci[e + 1..].starts_with("+") { sci[e + 2..].clone() } else { sci[e + 1..].clone() }) ?? 0
+    if power < -4 || power >= 6 {
+        let head = sci[..e].clone()
+        return "${without_zeros(head)}${sci[e..]}"
+    }
+    without_zeros(std.text.fmt_f64_fixed_ties_even(x, (5 - power).to_u64()))
+}
+
+/// A number as jq prints it, if it isn't one that was read and kept: with as few digits as say exactly this number.
+fn jq_text(x: f64) -> str {
+    if std.f64.trunc(x) == x && std.f64.abs(x) < 1.0e17 { return whole_text(x) }
+    let out = ""
+    std.text.push_f64_shortest(mut out, x)
+    out
+}
+
+priv fn without_zeros(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '0' { n -= 1 }
+    if n > 0 && s.byte(n - 1) == '.' { n -= 1 }
+    s[..n].clone()
+}
+
+/// Does JSON, or a program for jq, have a number that jq would write in another way than it was written?
+fn odd_numbers(d: [u8]) -> bool {
+    let quoted = false
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if quoted {
+            if c == '\\' { i += 1 } else if c == '"' { quoted = false }
+            i += 1
+            continue
+        }
+        if c == '"' { quoted = true }
+        if c < '0' || c > '9' || i > 0 && (d[i - 1] == '_' || d[i - 1] >= 'a' && d[i - 1] <= 'z' || d[i - 1] >= 'A' && d[i - 1] <= 'Z') {
+            i += 1
+            continue
+        }
+        let from = i
+        let point = false
+        while i < d.len() && (d[i] >= '0' && d[i] <= '9' || d[i] == '.') {
+            point = point || d[i] == '.'
+            i += 1
+        }
+        let small = point && d[from] == '0' && i > from + 5 && d[from + 2] == '0' && d[from + 3] == '0' && d[from + 4] == '0'
+        if i - from > 15 || small || point && d[i - 1] == '0' || i < d.len() && (d[i] == 'e' || d[i] == 'E') || d[from] == '0' && i > from + 1 && d[from + 1] != '.' { return true }
+    }
+    false
+}
+
+/// Formats that a program for awk asks for, and that come out differently.
+priv fn rare_format(p: str) -> bool {
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) != '%' {
+            i += 1
+            continue
+        }
+        i += 1
+        while i < p.len() && has("-+ #0123456789.", p.byte(i)) { i += 1 }
+        if i < p.len() && has("eEgGaAu*'", p.byte(i)) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Would rounding this number to so many places depend on how exactly it is kept? Bash keeps more digits than we do.
+priv fn on_the_edge(number: str, places: u64) -> bool {
+    let at = number.find(".") ?? return number.len() > 15
+    if number.len() > 16 { return true }
+    let part = number[at + 1..].clone()
+    if part.len() <= places { return false }
+    if part.byte(places) != '5' { return false }
+    for i in places + 1..part.len() { if part.byte(i) != '0' { return false } }
+    true
+}
+
+/// The number at the start of a text as `sort -n` reads it: blanks, a minus, digits, a point and digits. No plus, and no
+/// exponent. Zeros that say nothing are left out.
+priv struct Digits {
+    minus: bool
+    whole: str
+    part: str
+}
+
+priv fn digits_of(s: str) -> Digits {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    let minus = i < s.len() && s.byte(i) == '-'
+    if minus { i += 1 }
+    while i < s.len() && s.byte(i) == '0' { i += 1 }
+    let from = i
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    let whole = s[from..i].clone()
+    let part = ""
+    if i < s.len() && s.byte(i) == '.' {
+        let at = i + 1
+        i = at
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        while i > at && s.byte(i - 1) == '0' { i -= 1 }
+        part = s[at..i].clone()
+    }
+    Digits { minus: minus && (whole.len() > 0 || part.len() > 0), whole, part }
+}
+
+/// Compares two texts as `sort -n` does.
+fn number_cmp(a: str, b: str) -> Ordering {
+    let x = digits_of(a)
+    let y = digits_of(b)
+    if x.minus != y.minus { return if x.minus { Ordering.Less } else { Ordering.Greater } }
+    let size = if x.whole.len() != y.whole.len() { x.whole.len().cmp(y.whole.len()) } else if x.whole != y.whole { std.text.cmp(x.whole, y.whole) } else { std.text.cmp(x.part, y.part) }
+    if !x.minus { return size }
+    match size {
+        Ordering.Less => Ordering.Greater
+        Ordering.Greater => Ordering.Less
+        Ordering.Equal => Ordering.Equal
+    }
+}
+
+test "numbers as sort -n sees them" {
+    assert number_cmp("2e3", "9") is Ordering.Less
+    assert number_cmp("+5", "1") is Ordering.Less
+    assert number_cmp(" -3", "-2.5") is Ordering.Less
+    assert number_cmp("-0", "0") is Ordering.Equal && number_cmp("", "0") is Ordering.Equal
+    assert number_cmp("007", "7.0") is Ordering.Equal
+    assert number_cmp("9007199254740993", "9007199254740992") is Ordering.Greater
+    assert number_cmp("1.10", "1.9") is Ordering.Less
 }

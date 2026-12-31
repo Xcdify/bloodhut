@@ -387,12 +387,8 @@ priv fn fmt_f64_json(x: f64) -> str {
     if trunc == x && ax < 9007199254740992.0 {
         return std.text.show(trunc.to_i64())
     }
-    let s = if ax >= 1e15 || ax < 1e-6 {
-        std.text.fmt_f64_sci(x, 12)
-    } else {
-        std.text.fmt_f64_fixed(x, 12)
-    }
-    trim_float_zeros(s)
+    // For Bloodhut: as few digits as say exactly this number, like jq.
+    jq_text(x)
 }
 
 priv fn trim_float_zeros(s: str) -> str {
@@ -709,11 +705,8 @@ priv fn version_cmp(a: str, b: str) -> Ordering {
 
 priv fn sort_cmp_chunk(a: str, b: str, numeric: bool, version: bool, ignore_case: bool, ignore_blanks: bool) -> Ordering {
     if numeric {
-        let (va, _) = parse_f64_leading(a)
-        let (vb, _) = parse_f64_leading(b)
-        if va < vb { return Ordering.Less }
-        if va > vb { return Ordering.Greater }
-        return Ordering.Equal
+        // For Bloodhut: digit by digit, so 2e3 is 2 and long numbers aren't rounded.
+        return number_cmp(a, b)
     }
     let sa = if ignore_blanks { trim_leading_blanks(a) } else { a.clone() }
     let sb = if ignore_blanks { trim_leading_blanks(b) } else { b.clone() }

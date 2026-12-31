@@ -6,8 +6,8 @@ pub struct Trouble { why: str }
 
 pub fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
 
-/// The snapshot that every machine is a copy of.
-pub const BASE: str = "hut"
+/// The snapshot that every machine is a copy of. Another number here has it made again.
+pub const BASE: str = "ready5"
 
 @derive(std.Json)
 priv struct Machine { id: str, memory_bytes: u64 = 0 }
@@ -80,6 +80,8 @@ priv fn Linux.call(l: Linux, method: str, path: str, body: [u8]) -> (u64, Vec<u8
         if (std.sys.Net.recv_upto(fd, mut got, 1 << 20) ?? 0) == 0 { break }
     }
     if head == 0 { fail trouble("The machines gave no answer.") }
+    // Half a file must not look like a whole one.
+    if length is .Some(n) && got.len() < head + n || chunked && !std.bytes.ends_with(got, b"0\r\n\r\n") { fail trouble("The answer of the machines broke off.") }
     let status = std.num.parse_u64(std.text.from_utf8_lossy(got.view_range(9, 12))) ?? 0
     let data = if chunked { unchunk(got.view_range(head, got.len())) } else { got.view_range(head, got.len()).to_vec() }
     (status, data)
@@ -153,14 +155,16 @@ pub fn Linux.run(l: Linux, id: str, cmd: Vec<str>, env: Vec<str>, cwd: str, stdi
     std.json.decode_bytes<Ran>(r) ?? fail trouble("The machine gave an answer I don't know.")
 }
 
-pub fn Linux.put(l: Linux, id: str, path: str, data: [u8]) needs { std.sys.Unix, std.sys.Net } fails { Trouble } {
-    let _ = l.ask("PUT", "/machines/$id/files?path=${encoded(path)}", data)?
+pub fn Linux.put(l: Linux, id: str, path: str, data: [u8], mode: u64) needs { std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let _ = l.ask("PUT", "/machines/$id/files?path=${encoded(path)}&mode=${octal(mode)}", data)?
 }
 
 pub fn Linux.get(l: Linux, id: str, path: str) -> Option<Vec<u8>> needs { std.sys.Unix, std.sys.Net } fails { Trouble } {
     let (status, data) = l.call("GET", "/machines/$id/files?path=${encoded(path)}", [])?
     if status == 200 { .Some(data) } else { .None }
 }
+
+priv fn octal(n: u64) -> str { "${n / 64 % 8}${n / 8 % 8}${n % 8}" }
 
 /// A path as part of a link.
 pub fn encoded(path: str) -> str {

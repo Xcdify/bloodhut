@@ -5,20 +5,24 @@ set -eu
 cd "$(dirname "$0")"
 OUT=$PWD/out; M=$OUT/mitosis-src; LOG=$OUT/log
 COMMIT=7cfd9c3307fc578748cb217a441584b6b5c81fc7
-MUSL=musl-dev-1.2.6-r9
+ALPINE=https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64
 NODE=v26.15.1 NODESUM=47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420
 [ "$(uname -sm)" = "Darwin arm64" ] || { echo "This script knows Apple silicon. For Linux, see mitosis-src/docs/start.md" >&2; exit 1; }
 export BLOOD_CC="${BLOOD_CC:-/opt/homebrew/opt/llvm@22/bin/clang}"
 mkdir -p "$LOG"
 
-if [ ! -d "$M/.git" ]; then
+if [ "$(git -C "$M" rev-parse HEAD 2>/dev/null)" != "$COMMIT" ]; then
+  # Also after a download that broke off.
   git init -q "$M"
   git -C "$M" fetch -q --depth 1 https://github.com/jackoregankenny/mitosis "$COMMIT"
   git -C "$M" checkout -q FETCH_HEAD
 fi
-[ "$(git -C "$M" rev-parse HEAD)" = "$COMMIT" ]
-# Alpine replaced a package since. And of everything for Linux, only the agent inside the machine is needed here.
-sed -e '/^headers=/,$d' -e "s/musl-dev-1.2.6-r7/$MUSL/" "$M/tools/build-linux.sh" > "$M/tools/build-agent.sh"
+# Alpine keeps only the newest build of a package, so its name of today is looked up. And of everything for Linux, only the
+# agent inside the machine is needed here.
+curl -fsSL "$ALPINE/" > "$LOG/alpine.html"
+newest() { grep -o "$1-r[0-9]*\.apk" "$LOG/alpine.html" | sort -V | tail -1 | sed 's/\.apk$//' | grep . || { echo "Alpine has no $1 any more. Please report this." >&2; exit 1; }; }
+MUSL=$(newest musl-dev-1.2.6) RT=$(newest compiler-rt-23.1.6)
+sed -e '/^headers=/,$d' -e "s/musl-dev-1.2.6-r[0-9]*/$MUSL/" -e "s/compiler-rt-23.1.6-r[0-9]*/$RT/" "$M/tools/build-linux.sh" > "$M/tools/build-agent.sh"
 chmod +x "$M/tools/build-agent.sh"
 
 echo "Building the monitor and the agent …"
@@ -49,7 +53,9 @@ if [ ! -f "$OUT/debian.disk" ]; then
   export DISK="$OUT/debian.new"
   cp -c "$OUT/debian.base" "$DISK"
   (cd "$M" && expect ../../tools.exp) > "$LOG/tools.log" 2>&1 < /dev/null || { tail -20 "$LOG/tools.log" >&2; exit 1; }
-  mv "$DISK" "$OUT/debian.disk"
+  # Written once more in one go. A copy of a disk in many small pieces is slow to change and to delete.
+  dd if="$DISK" of="$OUT/debian.tidy" bs=1m conv=sparse 2>/dev/null
+  rm "$DISK"; mv "$OUT/debian.tidy" "$OUT/debian.disk"
 fi
 cp "$M/out/mitosis" "$M/out/vmlinuz" "$M/out/initrd.gz" "$OUT/"
 ls -lh "$OUT/mitosis" "$OUT/vmlinuz" "$OUT/initrd.gz"; du -h "$OUT/debian.disk"

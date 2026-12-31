@@ -80,7 +80,7 @@ fn answer(mut huts: Map<u64, Hut>, m: bloodhut.wire.Message, mut out: std.bytes.
             let data: Vec<u8> = if m.parts.len() > 1 { m.parts[1].clone() } else { [] }
             hut.files.begin_run(m.number(2))
             hut.files.strict = true
-            let fits = !bloodkit.outside("/work", path) && data.len() <= LIMITS.max_file_size && hut.files.total_bytes + data.len() <= LIMITS.max_vfs_bytes && hut.files.files.len() < LIMITS.max_file_count && !hut.files.is_dir(path)
+            let fits = !bloodkit.outside("/work", path) && !hut.files.through_link(path) && data.len() <= LIMITS.max_file_size && hut.files.total_bytes + data.len() <= LIMITS.max_vfs_bytes && hut.files.files.len() < LIMITS.max_file_count && !hut.files.is_dir(path)
             if fits {
                 hut.files.ensure_parent_dirs(path)
                 fits = (try hut.files.write_file_bytes(path, data)) is .Ok(_)
@@ -125,6 +125,7 @@ fn answer(mut huts: Map<u64, Hut>, m: bloodhut.wire.Message, mut out: std.bytes.
 priv fn run(mut hut: Hut, m: bloodhut.wire.Message, mut out: std.bytes.Bytes) {
     let now = m.number(1)
     let files = std.mem.replace(mut hut.files, bloodkit.Vfs.new("/work"))
+    if !files.is_dir(hut.cwd) { hut.cwd = "/work" }
     let shell = bloodkit.ShellState.fresh(move files, hut.cwd, hut.env, LIMITS, now)
     shell.vfs.begin_run(now)
     let r = shell.run_strict(m.text(0))

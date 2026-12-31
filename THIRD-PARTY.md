@@ -4,7 +4,7 @@
 |---|---|---|
 | bloodkit 1.2.0 at `02c6b14`, changed | `vendor/bloodkit` | MIT, © 2026 İlyas Akın, see `vendor/bloodkit/LICENSE` |
 | Mitosis at `7cfd9c3` | downloaded by `vm/setup.sh` into `vm/out` | MIT, with its own `THIRD_PARTY.md` |
-| Gabarito, the typeface | `web/gabarito.woff2`, and inside the program | SIL Open Font License 1.1 |
+| Gabarito, the typeface | `web`, `docs` and `film`, and inside the program | SIL Open Font License 1.1, see `web/OFL.txt` |
 | Linux kernel and first files, from Alpine Linux | downloaded by `vm/setup.sh` | GPL-2.0 and others |
 | Debian 12, Node.js | downloaded by `vm/setup.sh` | many, see `/usr/share/doc` in a hut |
 

@@ -5,3 +5,6 @@
 *.log
 .DS_Store
 __pycache__/
+/film/node_modules
+/film/stills/
+/.work/

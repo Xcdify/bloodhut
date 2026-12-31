@@ -19,6 +19,62 @@ def eq(a, b):
 
 @test
 def _():
+    "the machine server can break: huts live on, and new ones come"
+    h = new(only='linux'); run(h, 'echo kept > /tmp/k; sleep 300 > /dev/null 2>&1 &'); server = [int(p) for p in subprocess.check_output(['pgrep', '-f', 'mitosis serve machines']).split() if b'bloodhut' in subprocess.check_output(['ps', '-o', 'command=', '-p', subprocess.check_output(['ps', '-o', 'ppid=', '-p', p]).strip()])]
+    eq(len(server), 1); os.kill(server[0], signal.SIGKILL); time.sleep(1.5)
+    eq(run(h, 'cat /tmp/k; pgrep -c sleep')['out'], 'kept\n1\n'); k = new(only='linux'); eq(run(k, 'uname')['out'], 'Linux\n'); end(k); end(h)
+@test
+def _():
+    "a long script moves to Linux with its files"
+    h = new(files={'keep': 'k\n'}); s = '# ' + 'x' * 300_000 + '\nuname; cat keep; mkdir -p d; cd d'; r = run(h, s)
+    eq((r['ran'], r['out'], r['cwd']), ('linux', 'Linux\nk\n', '/work/d')); r = run(h, s.replace('cat keep', 'cat ../keep')); eq(r['out'], 'Linux\nk\n'); end(h)
+@test
+def _():
+    "a command that is stopped while the hut moves to Linux costs no files"
+    h = new(files={f'f{i}': 'x' * 200_000 for i in range(20)}); eq(run(h, 'cp f0 g')['ran'], 'simulated')
+    r = run(h, 'python3 -c "import time; time.sleep(5)"', timeout_ms=1); eq(r['timed_out'], True); eq(run(h, 'ls | wc -l; cat f* g | wc -c')['out'], '21\n4200000\n'); end(h)
+@test
+def _():
+    "reading and writing files while the hut moves to Linux"
+    h = new(files={'a': 'first'}); got = []
+    ts = [threading.Thread(target=run, args=(h, 'uname'))] + [threading.Thread(target=lambda i=i: got.append((call('PUT', f'/huts/{h}/files?path=n{i}', f'v{i}', raw=True)[0], call('GET', f'/huts/{h}/files?path=n{i}', raw=True)[1], call('GET', f'/huts/{h}/files?path=a', raw=True)[1]))) for i in range(8)]
+    [t.start() for t in ts]; [t.join() for t in ts]; eq(sorted(got), sorted((204, f'v{i}'.encode(), b'first') for i in range(8)))
+    eq(run(h, 'uname; cat n* | wc -c')['out'], 'Linux\n16\n'); end(h)
+@test
+def _():
+    "a hut whose folder is gone goes on in /work"
+    for only in ('', 'linux'):
+        h = new(only=only); run(h, 'mkdir d; cd d'); run(h, 'rm -r ../d'); r = run(h, 'pwd; echo ok'); eq((r['out'], r['cwd']), ('/work\nok\n', '/work')); eq(run(h, 'cd ..; pwd')['out'], '/\n'); end(h)
+@test
+def _():
+    "a command that changes its channels or traces itself says what it would say in bash"
+    h = new(only='linux'); r = run(h, 'exec 2>&1; echo a; echo b >&2; cd /tmp'); eq((r['out'], r['err'], r['cwd']), ('a\nb\n', '', '/tmp'))
+    r = run(h, 'set -x; echo hi'); eq((r['out'], r['err']), ('hi\n', '+ echo hi\n'))
+    r = run(h, 'exec 1>&- 2>&-; cd /'); eq((r['code'], r['cwd']), (0, '/')); r = run(h, 'cd /usr; exit 7'); eq((r['code'], r['cwd']), (7, '/usr'))
+    r = run(h, "echo \"$0 $# $BASH_ENV$HUT_CWD$HUT_END$OLDPWD.\"; env | grep -c HUT"); eq(r['out'], 'bash 0 .\n0\n'); end(h)
+@test
+def _():
+    "a program that is written again stays a program"
+    h = new(files={'x.sh': '#!/bin/sh\necho 1\n'}); run(h, 'chmod 755 x.sh'); call('PUT', f'/huts/{h}/files?path=x.sh', '#!/bin/sh\necho 2\n'); eq(run(h, './x.sh; stat -c %a x.sh')['out'], '2\n755\n'); end(h)
+@test
+def _():
+    "what is too long to give back is marked as cut"
+    h = new(only='linux'); r = run(h, 'head -c 20000000 /dev/zero | tr "\\0" a'); eq((r['cut'], run(h, 'echo a')['cut']), (True, False)); end(h)
+@test
+def _():
+    "strange links, and pages of other websites, get no further than the door"
+    h = new(files={'a': '1'})
+    for p in ('%a', '%', '%zz', '%25%'): call('GET', f'/huts/{h}/files?path=' + p, raw=True)
+    s = __import__('socket').create_connection(('localhost', PORT)); s.sendall(f'GET /huts/{h}/files?path=%a\u00e9 HTTP/1.1\r\nHost: localhost\r\n\r\n'.encode()); assert b'404' in s.recv(400).split(b'\r\n')[0]; s.close()
+    def ask(path='/huts', **k):
+        c = http.client.HTTPConnection('localhost', PORT, timeout=9); c.request('GET', path, headers={a.replace('_', '-'): b for a, b in k.items()}); return c.getresponse().status
+    eq([ask(), ask(Sec_Fetch_Site='same-origin'), ask(Sec_Fetch_Site='none'), ask(Sec_Fetch_Site='cross-site'), ask(Sec_Fetch_Site='same-site'), ask(Origin='https://example.com'), ask(Host='example.com'), ask('/', Sec_Fetch_Site='cross-site'), ask('/', Host='example.com')], [200, 200, 200, 403, 403, 403, 403, 200, 403]); end(h)
+@test
+def _():
+    "a hut that can't get its files isn't left behind"
+    n = len(call('GET', '/huts')['huts']); r = call('POST', '/huts', {'files': {'/proc/nope/x': 'a'}}); assert 'error' in r, r; eq(len(call('GET', '/huts')['huts']), n)
+@test
+def _():
     "files, links and the folder come along to Linux"
     h = new(files={'src/a.txt': 'one\n', '/tmp/t': 'tmp'})
     eq(run(h, 'mkdir -p "deep/er dir/x" empty; echo "é ü" > "deep/er dir/y z"; ln -s src/a.txt link; cd deep')['ran'], 'simulated')
@@ -121,9 +177,15 @@ def _():
     eq(call('POST', f'/huts/{h}/sleep', raw=True)[0], 500); t.join(); eq(call('POST', f'/huts/{h}/sleep')['lives'], 'asleep'); eq(run(h, 'cat ok')['out'], 'ok\n'); end(h)
 @test
 def _():
+    "silent visitors don't keep others out"
+    import socket; quiet = [socket.create_connection(('localhost', PORT)) for _ in range(260)]; t = time.time()
+    h = new(cmd='echo hi'); end(h); took = time.time() - t; [q.close() for q in quiet]
+    if took > 20: raise AssertionError(took)
+@test
+def _():
     "strangers and nonsense are refused"
     c = http.client.HTTPConnection('localhost', PORT); c.request('GET', '/huts', headers={'Origin': 'https://evil.example'}); eq(c.getresponse().status, 403)
-    c = http.client.HTTPConnection('localhost', PORT); c.request('GET', '/huts', headers={'Host': 'evil.example'}); eq(c.getresponse().status, 403)
+    for host in ('evil.example', 'localhost.evil.example', '127.0.0.1.evil.example:7474'): c = http.client.HTTPConnection('localhost', PORT); c.request('GET', '/huts', headers={'Host': host}); eq(c.getresponse().status, 403)
     eq(call('POST', '/huts/nope/run', {'cmd': 'ls'}, raw=True)[0], 404); eq(call('POST', '/huts', '{"cmd":', raw=True)[0], 400); eq(call('GET', '/x', raw=True)[0], 404)
 print('\n%s' % ('All good.' if not bad else f'{len(bad)} failed'))
 sys.exit(1 if bad else 0)
