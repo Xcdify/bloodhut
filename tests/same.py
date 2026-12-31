@@ -5,17 +5,19 @@ which folder, and every file, folder and link that is left. The simulation may l
 give another answer.
 
   python3 tests/same.py made 600 [seed]     scripts put together at random
+  python3 tests/same.py patterns 600 [seed] random patterns for grep, sed and awk
+  python3 tests/same.py big 600 [seed]      long lines, long lists and deep nesting
   python3 tests/same.py cases FOLDER        the cases of bloodkit (parity/cases)
   python3 tests/same.py list                commands as agents write them (tests/agent.txt)
 """
-import collections, glob, http.client, json, os, random, sys, threading, time
+import collections, glob, http.client, json, os, random, sys, threading, time, urllib.parse
 PORT = int(os.environ.get('PORT', 7474)); THREADS = int(os.environ.get('THREADS', 6)); LIMIT = float(os.environ.get('LIMIT', 55))
 local = threading.local()
 def call(m, p, b=None):
     if not hasattr(local, 'c'): local.c = http.client.HTTPConnection('localhost', PORT, timeout=60)
     for again in (1, 0):
         try:
-            local.c.request(m, p, json.dumps(b) if b is not None else None); r = local.c.getresponse(); d = r.read()
+            local.c.request(m, p, b if isinstance(b, bytes) else json.dumps(b) if b is not None else None); r = local.c.getresponse(); d = r.read()
             return json.loads(d) if d else None
         except (http.client.HTTPException, OSError):
             local.c = http.client.HTTPConnection('localhost', PORT, timeout=60)
@@ -30,10 +32,11 @@ def both(files, script):
     fa = call('POST', f"/huts/{h['id']}/run", {'cmd': LOOK})['out']; call('DELETE', '/huts/' + h['id'])
     if not hasattr(local, 'linux'): local.linux = call('POST', '/huts', {'only': 'linux'})['id']
     call('POST', f'/huts/{local.linux}/run', {'cmd': 'cd /; rm -rf /work /tmp/*; mkdir /work; cd /work'})
-    if files:
-        import shlex
-        put = 'cd /work\n' + '\n'.join('mkdir -p -- %s; printf %%s %s > %s' % (shlex.quote(os.path.dirname(os.path.join('/work', p)) or '/'), shlex.quote(c), shlex.quote(os.path.join('/work', p))) for p, c in files.items())
+    if len(files) and sum(map(len, files.values())) < 60000:
+        put = 'cd /work\n' + '\n'.join('mkdir -p -- %s; printf %%s %s > %s' % (q(os.path.dirname(os.path.join('/work', p)) or '/'), q(c), q(os.path.join('/work', p))) for p, c in files.items())
         call('POST', f'/huts/{local.linux}/run', {'cmd': put})
+    else:
+        for p, c in files.items(): call('PUT', f'/huts/{local.linux}/files?path=' + urllib.parse.quote(p), c.encode())
     b = call('POST', f'/huts/{local.linux}/run', {'cmd': script, 'timeout_ms': 10000}); fb = call('POST', f'/huts/{local.linux}/run', {'cmd': LOOK})['out']
     pick = lambda r, f: {'code': r['code'], 'out': r['out'], 'err': r['err'], 'cwd': r['cwd'], 'files': f}
     return None, pick(a, fa), pick(b, fb)
@@ -51,6 +54,7 @@ def go(cases, name):
                 if left == 'error': n['wrong'] += 1; wrong.append((i, files, script, a, None))
                 elif left is not None: n['left'] += 1; why[left[:46]] += 1
                 elif a == b: n['same'] += 1
+                elif b['code'] == 124: n['too slow for Linux'] += 1
                 # Linux lists folders in the order of its disk, which can be any order.
                 elif ('find' in script or 'grep' in script) and (loose(a) == loose(b) or '-exec cat' in script): n['same but for the order of files'] += 1
                 else: n['wrong'] += 1; wrong.append((i, files, script, a, b))
@@ -96,6 +100,28 @@ def made(n, seed):
         parts = [cmdline(r) for _ in range(r.choice([1, 1, 2, 3, 4]))]; s = parts[0]
         for p in parts[1:]: s += r.choice(['; ', '\n', ' && ', ' || ', '\n']) + p if '<<' not in s else '\n' + p
         yield files, s
+def regex(r, deep=0):
+    out = ''
+    for _ in range(r.randint(1, 4)):
+        k = r.random()
+        if k < .5: x = r.choice(['a', 'b', 'c', 'ab', 'foo', '1', '-', ' '])
+        elif k < .62: x = '.'
+        elif k < .8: x = r.choice(['[ab]', '[^a]', '[a-c]', '[0-9]', '[[:alpha:]]', '[[:digit:]]', '[^ ]', '[a-z0-9_]', '\\w', '\\s', '\\.', '[.]', '[]a]', '[a-]', '\\S', '\\W'])
+        elif k < .95 and deep < 2: x = '(' + regex(r, deep + 1) + (('|' + regex(r, deep + 1)) if r.random() < .3 else '') + ')'
+        else: x = r.choice(['\\b', '\\<', '\\>', 'a'])
+        if r.random() < .35 and not x.startswith(('\\b', '\\<', '\\>')): x += r.choice(['*', '+', '?', '{2}', '{1,2}', '{0,1}', '*', '+'])
+        out += x
+    if not deep: out = ('^' if r.random() < .15 else '') + out + ('$' if r.random() < .15 else '')
+    return out
+def patterns(n, seed):
+    for i in range(n):
+        r = random.Random(seed * 7_000_003 + i); e = regex(r); lines = '\n'.join(''.join(r.choice(['a', 'b', 'c', 'ab', 'foo', '1', '2', '-', ' ', '.', '_', 'A', 'x']) for _ in range(r.randint(0, 9))) for _ in range(r.randint(1, 6))) + '\n'
+        t = e.replace('/', '')
+        yield {'f': lines}, r.choice([lambda: 'grep -E %s f; echo $?' % q(e), lambda: 'grep -oE %s f; echo $?' % q(e), lambda: 'grep -cE %s f' % q(e), lambda: 'grep -vE %s f' % q(e), lambda: 'grep -wE %s f' % q(e), lambda: 'grep -xE %s f' % q(e), lambda: 'grep -iE %s f' % q(e), lambda: 'grep %s f' % q(e), lambda: 'sed -E %s f' % q('s/%s/[&]/' % t), lambda: 'sed -E %s f' % q('s/%s/[&]/g' % t), lambda: 'sed -E %s f' % q('s/%s/<\\1>/' % t), lambda: 'sed -n -E %s f' % q('/%s/p' % t), lambda: 'sed %s f' % q('s/%s/[&]/g' % t), lambda: 'awk %s f' % q('/%s/' % t), lambda: 'awk %s f' % q('{gsub(/%s/,"X"); print}' % t), lambda: 'awk %s f' % q('{print match($0,/%s/), RSTART, RLENGTH}' % t), lambda: 'awk %s f' % q('{n=split($0,p,/%s/); print n, p[1]}' % t), lambda: 'awk -F%s %s f' % (q(t), q('{print NF, $2}')), lambda: 'while read -r l; do [[ $l =~ %s ]] && echo "${BASH_REMATCH[0]}"; done < f' % e.replace(' ', '\\ '), lambda: 'while read -r l; do [[ $l =~ a(b*)c? ]] && echo y || echo n; done < f'])()
+def big(n, seed):
+    for i in range(n):
+        r = random.Random(seed * 11_000_027 + i); k = r.choice([50, 500, 1900, 2100, 4097, 9000, 10001, 20000, 70000]); line = ''.join(r.choice(['foo', 'a', 'b', ' ', 'bar', '1']) for _ in range(k // 2)); many = '\n'.join(r.choice(['a', 'b 2', 'foo', '10', '9', 'x y z']) for _ in range(k)) + '\n'
+        yield {'l': line + '\n', 'm': many, 's/n': many[:300]}, r.choice([lambda: "grep -o 'foo.*bar' l | wc -c", lambda: "grep -c 'a.*b.*foo' l", lambda: "sed 's/a.*b/X/' l | wc -c", lambda: "sed 's/foo/X/g' l | md5sum", lambda: "grep -o foo l | wc -l", lambda: 'for i in {1..%d}; do echo $i; done | tail -1' % k, lambda: 'echo {1..%d} | wc -w' % k, lambda: 'seq %d | tail -1' % k, lambda: "printf 'x%%.0s' {1..%d} | wc -c" % k, lambda: "printf '%%s\\n' $(cat m) | sort | uniq -c", lambda: 'sort m | uniq -c | sort -rn', lambda: 'sort -n m | md5sum', lambda: "awk '{s+=$2} END{print s, NR}' m", lambda: 'wc m; wc l', lambda: 'x=$(cat l); echo ${#x}', lambda: 'x=$(cat m); echo "$x" | tail -2', lambda: 'head -c %d l | wc -c' % (k // 3), lambda: 'tail -c %d l | md5sum' % (k // 3), lambda: 'tac m | head -2', lambda: 'cut -c1-20 l; cut -d" " -f2 m | sort -u', lambda: "tr a-z A-Z < l | md5sum", lambda: 'i=0; while [ $i -lt %d ]; do i=$((i+1)); done; echo $i' % k, lambda: 'while read -r a; do echo "$a"; done < m | md5sum', lambda: 'cat m m m m > n; wc -l n; rm m', lambda: "printf '%%%dd' 7 | wc -c" % k, lambda: "printf '%%.%df' 1.5" % (k % 40), lambda: 'mkdir -p %s && find . -type d | wc -l' % '/'.join('d%d' % j for j in range(k % 60)), lambda: 'for i in $(seq %d); do echo $i > s/f$i; done; ls s | wc -l; cat s/* | md5sum' % (k % 700), lambda: 'cat m | xargs -n 3 | md5sum', lambda: 'cat m | xargs | wc -c', lambda: 'base64 l | md5sum', lambda: 'base64 -w 0 l | base64 -d | md5sum', lambda: 'grep -n foo m | tail -1; grep -v a m | wc -l', lambda: "sed -n '$p' m; sed -n '%d,+2p' m" % (k // 2), lambda: 'nl m | tail -1; cat -n m | tail -1', lambda: 'paste -sd, m | md5sum', lambda: 'rev l | md5sum', lambda: "jq -n '[range(%d)] | length'" % k, lambda: 'v=abc; echo "${v:%d:%d}"' % (r.randint(-4, 4), r.randint(-4, 4)), lambda: 'f() { [ $1 -gt 0 ] && f $(($1-1)) || echo end; }; f %d' % (k % 90), lambda: 'echo $((2**%d))' % r.randint(0, 70), lambda: 'a=(); for i in {1..%d}; do a+=($i); done; echo ${#a[@]} ${a[-1]}' % (k % 3000), lambda: 'x=ab; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do x=$x$x; done; echo ${#x}; echo "$x" | md5sum'])()
 def cases(folder):
     for f in sorted(glob.glob(folder + '/*.json')):
         d = json.load(open(f)); base = d.get('files', {}) if isinstance(d, dict) else {}
@@ -106,6 +132,7 @@ def cases(folder):
 if __name__ == '__main__':
     what = sys.argv[1]
     if what == 'made': sys.exit(1 if go(made(int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 1), 'made') else 0)
+    if what in ('patterns', 'big'): sys.exit(1 if go({'patterns': patterns, 'big': big}[what](int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 1), what) else 0)
     if what == 'cases': sys.exit(1 if go(cases(sys.argv[2]), 'cases') else 0)
     if what == 'list':
         L = [l.rstrip('\n') for l in open(os.path.join(os.path.dirname(__file__), 'agent.txt')) if l.strip() and not l.startswith('#')]

@@ -7,7 +7,8 @@ expect "mitosis# "
 cmd "apk add -q --no-progress e2fsprogs debootstrap debian-archive-keyring xz tar perl"
 cmd "mkfs.ext4 -q -E lazy_itable_init=0 /dev/vda && mount -t ext4 /dev/vda /mnt"
 cmd "debootstrap --variant=minbase --include=ca-certificates bookworm /mnt http://deb.debian.org/debian > /tmp/deb.log 2>&1 || (tail -20 /tmp/deb.log; false)"
-cmd "sync && umount /mnt"
+# debootstrap leaves these mounted.
+cmd "sync; umount /mnt/sys /mnt/proc 2> /dev/null; umount /mnt"
 send "exit\r"
 expect eof
 exit [lindex [wait] 3]

@@ -227,6 +227,8 @@ pub fn ShellState.configure(
 }
 
 priv fn ShellState.clone_for_subshell(mut st: ShellState) -> ShellState {
+    // For Bloodhut: a copy of the shell is more work than a step.
+    st.steps += 20
     // Move VFS into subshell (shared filesystem semantics, zero VFS clone!)
     let vfs = std.mem.replace(mut st.vfs, Vfs.new("/"))
     ShellState {
@@ -279,6 +281,7 @@ priv fn ShellState.clone_for_subshell(mut st: ShellState) -> ShellState {
 
 priv fn ShellState.restore_vfs_from_subshell(mut st: ShellState, mut sub: ShellState) -> () {
     st.vfs = std.mem.replace(mut sub.vfs, Vfs.new("/"))
+    if sub.stdout_truncated || sub.stderr_truncated { st.vfs.leave("a lot of output") }
     st.steps = sub.steps
     st.loop_iters = sub.loop_iters
     if st.gate_mode {
@@ -1513,7 +1516,7 @@ priv fn ShellState.dispatch_command(
         }
     }
 
-    if st.vfs.strict && st.unsure(cmd_name, args, sb.remaining()) is .Some(why) {
+    if st.vfs.strict && st.unsure(cmd_name, args, if deaf(cmd_name) { "" } else { sb.remaining() }) is .Some(why) {
         st.vfs.leave(why)
         return EvalResult { exit_code: 1, stdout: "", stderr: "", flow: FlowKind.Exit { code: 1 } }
     }
@@ -1598,7 +1601,8 @@ priv fn ShellState.dispatch_command_inner(
     // 3. GuardPolicy + VFS limits check for mutating builtins
     // In Gate mode, sed/rm/mv enforce read-only per-file inside their own builtins
     // so writable files still complete (e.g. `sed -i` exit 4, `rm -rf` partial delete, `mv` tree record).
-    let stdin_str = sb.remaining()
+    // For Bloodhut: a copy of the input at every step makes a loop over a long file very slow.
+    let stdin_str = if deaf(cmd_name) { "" } else { sb.remaining() }
     let skip_preflight_guard = st.gate_mode && (cmd_name == "sed" || cmd_name == "rm" || cmd_name == "mv")
     if !skip_preflight_guard {
         if check_mutating_builtin_guard(st.vfs, st.cwd, st.policy, st.limits, cmd_name, args, stdin_str.len()) is .Err(msg) {
@@ -2172,6 +2176,11 @@ priv fn ShellState.get_scalar(st: ShellState, name: str) -> Option<str> {
 }
 
 priv fn ShellState.set_scalar(mut st: ShellState, name: str, raw_val: str) -> () {
+    // Doubling a text a few times fills any memory.
+    if raw_val.len() > 1_000_000 {
+        st.vfs.leave("a very long text")
+        return
+    }
     let val = if !st.int_vars.is_empty() && st.int_vars.contains(name) {
         let err = ""
         match st.eval_arith_str(raw_val, mut err) {
@@ -2207,6 +2216,10 @@ priv fn ShellState.set_scalar(mut st: ShellState, name: str, raw_val: str) -> ()
 }
 
 priv fn ShellState.append_scalar(mut st: ShellState, name: str, raw_val: str) -> () {
+    if raw_val.len() + (st.get_scalar(name) ?? "").len() > 1_000_000 {
+        st.vfs.leave("a very long text")
+        return
+    }
     if st.int_vars.contains(name) {
         let cur = st.get_scalar(name) ?? "0"
         let err = ""
@@ -2739,6 +2752,7 @@ struct ExpSeg {
 priv fn ShellState.expand_words(mut st: ShellState, w: Word, mut exp_err: str, mut exp_abort: bool) -> Vec<str> {
     // Stage 1: Brace expansion on unquoted literals
     let brace_words = expand_braces_word(w)
+    if st.vfs.strict && brace_words.len() > 2000 { st.vfs.leave("a long list between braces") }
     let out: Vec<str> = []
     for bw in brace_words {
         let expanded = st.expand_one_word_multi(bw, mut exp_err, mut exp_abort)
@@ -3442,6 +3456,7 @@ priv fn ShellState.apply_param_transform(
             let total = (chars.len() - 1).to_i64()
             let start = if off_val < 0 { total + off_val } else { off_val }
             if start < 0 || start >= total {
+                if length is .Some(_) { st.vfs.leave("a piece of text past the end") }
                 return ""
             }
             let end = match length {
@@ -3456,6 +3471,7 @@ priv fn ShellState.apply_param_transform(
                         }
                     }
                     if len_val < 0 {
+                        if total + len_val < start { st.vfs.leave("a piece of text with a length below zero") }
                         let e = total + len_val
                         if e < start { start } else { e }
                     } else {

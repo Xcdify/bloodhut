@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloodhut</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3 2 16h4v12h20V16h4z' fill='%23c8102e'/%3E%3Cpath d='M13 28v-8a3 3 0 0 1 6 0v8z' fill='%23fff'/%3E%3C/svg%3E">
+<style>
+@font-face { font-family: Gabarito; src: url(FONT) format("woff2"); font-weight: 400 900 }
+:root {
+  color-scheme: light;
+  --page: #ece8f3; --raised: #f8f6fc; --line: #d3cbe0; --ink: #2b0b2e; --soft: #6b5a7d; --blood: #c8102e; --on-blood: #fff;
+  --real: #2b0b2e; --real-ink: #efe6f6; --real-soft: #b8a3ca; --real-bad: #ff8fa3; --bad: #a00d26;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #1f0c26; --raised: #38204a; --line: #54376a; --ink: #f1eaf7; --soft: #bda9ce; --blood: #d8183a; --bad: #ff8fa3;
+    --real: #12041a; --real-ink: #efe6f6; --real-soft: #a48db8;
+  }
+}
+* { box-sizing: border-box; margin: 0 }
+body { font: 16px/1.5 Gabarito, system-ui, sans-serif; background: var(--page); color: var(--ink); height: 100dvh; display: grid; grid-template: auto minmax(0, 1fr) / 232px minmax(0, 1fr) }
+button, input { font: inherit; color: inherit }
+button { cursor: pointer; background: none; border: 0 }
+:focus-visible { outline: 2px solid var(--blood); outline-offset: 2px }
+header { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 6px 20px; flex-wrap: wrap; padding: 18px 24px 14px }
+h1 { font-size: 26px; font-weight: 800; letter-spacing: -.02em; line-height: 1.1 }
+header p { color: var(--soft); flex: 1; min-width: 260px }
+nav { overflow-y: auto; padding: 4px 12px 20px 24px; display: flex; flex-direction: column; gap: 4px }
+nav button { display: grid; grid-template-columns: 1fr auto; text-align: left; padding: 8px 12px; border-radius: 8px; line-height: 1.3 }
+nav button:hover { background: var(--raised) }
+nav button[aria-current] { background: var(--raised); box-shadow: inset 3px 0 0 var(--blood) }
+nav span { color: var(--soft); font-size: 14px; grid-column: 1 }
+.new { background: var(--blood); color: var(--on-blood); font-weight: 600; justify-content: center; grid-template-columns: auto; margin-bottom: 10px }
+nav .new:hover { background: var(--bad); color: var(--page) }
+main { margin: 0 24px 24px 0; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; background: var(--raised); min-width: 0 }
+main.real { background: var(--real) }
+#said { flex: 1; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column }
+#said, #ask { font: 14px/1.55 ui-monospace, "SF Mono", Menlo, Consolas, monospace }
+.ground { padding: 18px 22px; background: var(--raised) }
+.ground.real { background: var(--real); color: var(--real-ink); --soft: var(--real-soft); --bad: var(--real-bad); flex: 1 }
+.seam { font: 600 17px/1.35 Gabarito, system-ui, sans-serif; padding-bottom: 14px }
+.seam small { display: block; font-size: 15px; font-weight: 400; color: var(--soft) }
+.did { margin-bottom: 12px }
+.did > div { display: flex; gap: 16px; justify-content: space-between; align-items: baseline }
+.did b { font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere }
+.did b::before, #ask::before { content: "$ "; color: var(--blood) }
+.ground.real .did b::before, main.real #ask::before { color: var(--real-bad) }
+.did time { font: 14px Gabarito, system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--soft); white-space: nowrap }
+pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere }
+pre.err { color: var(--bad) }
+.empty { font: 16px/1.5 Gabarito, system-ui, sans-serif; max-width: 62ch }
+.empty button { display: block; font: 14px/1.5 ui-monospace, Menlo, monospace; text-align: left; padding: 7px 12px; margin-top: 6px; background: var(--page); border-radius: 8px; overflow-wrap: anywhere }
+.empty button:hover { box-shadow: inset 0 0 0 1px var(--blood) }
+#ask { display: flex; align-items: baseline; gap: 1ch; padding: 12px 22px; border-top: 1px solid var(--line) }
+.real #ask { color: var(--real-ink); border-color: #54376a }
+#ask input { flex: 1; min-width: 0; border: 0; background: none; outline: 0; padding: 4px 0 }
+#ask:focus-within { box-shadow: inset 0 2px 0 var(--blood) }
+#acts { display: flex; gap: 8px; padding: 0 22px 14px }
+#acts button { font-family: Gabarito, system-ui, sans-serif; font-size: 15px; padding: 5px 12px; border-radius: 8px; border: 1px solid var(--line) }
+#acts button:hover { border-color: var(--blood) }
+#acts button:disabled { opacity: .5; cursor: default; border-color: var(--line) }
+.real #acts button { color: var(--real-ink); border-color: #54376a }
+@media (max-width: 720px) {
+  body { grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr) }
+  header, nav { padding-inline: 16px }
+  nav { flex-direction: row; overflow-x: auto; padding-block: 0 12px } nav button { flex: none } .new { margin: 0 }
+  main { margin: 0 16px 16px } .ground { padding: 14px 16px } #ask, #acts { padding-inline: 16px }
+}
+</style>
+<header><h1>Bloodhut</h1><p>A hut is a small machine for an agent. It starts as a simulation, and becomes real Linux when a command needs it.</p></header>
+<nav aria-label="Huts"></nav>
+<main>
+  <div id="said" aria-live="polite"></div>
+  <form id="ask"><input aria-label="Command" autocomplete="off" autocapitalize="off" spellcheck="false" autofocus></form>
+  <div id="acts"><button id="copy">Copy</button><button id="rest">Put to sleep</button><button id="gone">Remove</button></div>
+</main>
+<script>
+const $ = s => document.querySelector(s), said = $('#said'), box = $('#ask input'), main = $('main')
+const TRY = ['echo hello > a.txt && ls', 'for i in 1 2 3; do echo "line $i"; done | sort -r', "python3 -c \"print(open('a.txt').read().upper())\"", 'docker run --rm alpine cat /etc/alpine-release']
+let huts = [], at = null, past = [], back = 0, busy = false
+const logs = {}
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e }
+const api = async (how, path, body) => { const r = await fetch(path, { method: how, body: body && JSON.stringify(body) }), t = await r.text(), d = t ? JSON.parse(t) : null; if (!r.ok) throw Error(d?.error || 'The server said ' + r.status); return d }
+const time = us => us < 1000 ? (us / 1000).toFixed(2) + ' ms' : us < 1e4 ? (us / 1000).toFixed(1) + ' ms' : us < 1e6 ? Math.round(us / 1000) + ' ms' : (us / 1e6).toFixed(1) + ' s'
+const where = h => h.lives == 'linux' ? 'Real Linux' : h.lives == 'asleep' ? 'Asleep' : 'Simulated'
+function list() {
+  const nav = $('nav'), add = el('button', 'new', 'New hut'); add.onclick = fresh; nav.replaceChildren(add)
+  for (const h of huts) { const b = el('button', '', h.id); b.append(el('span', '', where(h))); if (h.id == at) b.setAttribute('aria-current', 'true'); b.onclick = () => { at = h.id; draw() }; nav.append(b) }
+}
+function draw() {
+  list()
+  const h = huts.find(x => x.id == at), log = logs[at] || []; said.replaceChildren()
+  let ground = el('div', 'ground'), real = false
+  if (h && h.lives != 'simulated' && log[0]?.ran != 'simulated') { ground.classList.add('real'); real = true }
+  said.append(ground)
+  if (real && log.length && !log[0].moved) ground.append(el('div', 'seam', 'Real Linux'))
+  if (!log.length) {
+    const e = el('div', 'empty', h ? 'Type a command, or try one of these.' : 'Make a hut to begin.')
+    if (h) for (const c of TRY) { const b = el('button', '', c); b.onclick = () => run(c); e.append(b) }
+    ground.append(e)
+  }
+  for (const x of log) {
+    if (x.ran == 'linux' && !real) {
+      real = true; ground = el('div', 'ground real'); said.append(ground)
+      const s = el('div', 'seam', 'Real Linux from here'); s.append(el('small', '', x.moved ? `The simulation left this to Linux: ${x.moved}. The move and the command took ${time(x.us)}.` : '')); ground.append(s)
+    }
+    const d = el('div', 'did'), top = el('div'); top.append(el('b', '', x.cmd), el('time', '', x.us == null ? (x.wait ? 'running' : '') : time(x.us))); d.append(top)
+    if (x.out) d.append(el('pre', '', x.out)); if (x.err) d.append(el('pre', 'err', x.err))
+    ground.append(d)
+  }
+  main.classList.toggle('real', real); said.scrollTop = said.scrollHeight
+  for (const b of $('#acts').children) b.disabled = !h; if (h?.lives == 'asleep' || h?.lives == 'simulated') $('#rest').disabled = true
+}
+async function look() { huts = (await api('GET', '/huts')).huts; if (!huts.some(h => h.id == at)) at = huts.at(-1)?.id ?? null; draw() }
+async function fresh() { at = (await api('POST', '/huts')).id; logs[at] = []; await look(); box.focus() }
+async function run(cmd) {
+  if (busy || !cmd.trim()) return
+  if (cmd.trim() == 'clear') { logs[at] = []; return draw() }
+  if (!at) await fresh()
+  const id = at, x = { cmd, wait: true, ran: huts.find(h => h.id == id)?.lives == 'simulated' ? 'simulated' : 'linux' }; (logs[id] ||= []).push(x); past.push(cmd); back = past.length; busy = true; draw()
+  try { const r = await api('POST', `/huts/${id}/run`, { cmd }); Object.assign(x, r, { wait: false }); if (r.timed_out) x.err += '\nThis took too long, so it was stopped.' }
+  catch (e) { Object.assign(x, { wait: false, err: e.message }) }
+  busy = false; await look(); box.focus()
+}
+$('#ask').onsubmit = e => { e.preventDefault(); const c = box.value; box.value = ''; run(c) }
+box.onkeydown = e => { if (e.key == 'ArrowUp' && back > 0) { box.value = past[--back]; e.preventDefault() } if (e.key == 'ArrowDown') { back = Math.min(back + 1, past.length); box.value = past[back] || '' } }
+$('#copy').onclick = async () => { const from = at; at = (await api('POST', `/huts/${from}/fork`, { count: 1 })).huts[0].id; logs[at] = [...(logs[from] || [])]; await look(); box.focus() }
+$('#rest').onclick = async () => { await api('POST', `/huts/${at}/sleep`); await look(); box.focus() }
+$('#gone').onclick = async () => { await api('DELETE', `/huts/${at}`); at = null; await look() }
+look().then(() => huts.length || fresh()); setInterval(() => busy || document.hidden || api('GET', '/huts').then(r => { if (JSON.stringify(r.huts) != JSON.stringify(huts)) { huts = r.huts; list() } }).catch(() => {}), 2000)
+</script>
+</html>

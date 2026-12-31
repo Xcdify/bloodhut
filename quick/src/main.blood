@@ -2,14 +2,14 @@ namespace bloodhut.quick
 
 /// The simulation is for small work. What is bigger goes to real Linux.
 const LIMITS: bloodkit.SandboxLimits = bloodkit.SandboxLimits {
-    max_steps: 200_000
+    max_steps: 60_000
     max_output_bytes: 4 * 1024 * 1024
     max_vfs_bytes: 16 * 1024 * 1024
     max_file_size: 4 * 1024 * 1024
     max_file_count: 4096
     max_call_depth: 40
     max_regex_steps: 200_000
-    max_loop_iters: 100_000
+    max_loop_iters: 30_000
 }
 
 priv struct Hut {

@@ -9,6 +9,9 @@ pub struct Shell {
     out: std.bytes.Bytes
 }
 
+/// So long, in nanoseconds, a simulation may think.
+priv const PATIENCE: u64 = 2_000_000_000
+
 /// The program that held this hut broke.
 @derive(Copy)
 pub struct Broke {}
@@ -46,9 +49,12 @@ pub fn Shell.ask(mut s: Shell, program: str, kind: u8, hut: u64, parts: [Vec<u8>
 priv fn Shell.exchange(mut s: Shell) -> Option<bloodhut.wire.Message> {
     s.input.clear()
     s.child.write_all(s.out) ?? return .None
+    // Nothing in the simulation should take long. If it does, the program is stopped, and Linux takes over.
+    let until = std.perf.now_ns() + PATIENCE
     while true {
         if bloodhut.wire.length(s.input) is .Some(n) && s.input.len() >= n { break }
-        if (s.child.read_stdout_some(mut s.input) ?? 0) == 0 { return .None }
+        let now = std.perf.now_ns()
+        if now >= until || (s.child.read_stdout_within(mut s.input, until - now) ?? 0) == 0 { return .None }
     }
     .Some(bloodhut.wire.read(s.input) ?? return .None)
 }

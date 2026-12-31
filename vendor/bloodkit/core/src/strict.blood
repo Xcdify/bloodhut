@@ -188,6 +188,11 @@ fn one_of(x: str, set: [str]) -> bool {
     false
 }
 
+/// Commands that never look at their input.
+fn deaf(name: str) -> bool {
+    one_of(name, ["echo", "printf", "true", "false", ":", "test", "[", "cd", "pwd", "exit", "return", "break", "continue", "shift", "let", "set", "shopt", "export", "unset", "local", "mkdir", "rm", "rmdir", "cp", "mv", "touch", "ln", "ls", "find", "basename", "dirname", "realpath", "readlink", "seq", "getopts", "read"])
+}
+
 priv fn has(set: str, c: u8) -> bool {
     for i in 0..set.len() { if set.byte(i) == c { return true } }
     false
@@ -217,7 +222,8 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
     let .Some(k) = known(name) else { return .Some(name.clone()) }
     match name {
         "echo" => if echo_unsure(args) { return .Some("echo -e with rare codes") }
-        "printf" => if printf_unsure(args) { return .Some("printf with rare codes") }
+        // Bloodkit repeats a format only so often, and cuts what is very wide.
+        "printf" => if args.len() > 5000 || printf_unsure(args) { return .Some("printf with rare codes") }
         "test" | "[" => { if st.test_unsure(args) is .Some(why) { return .Some(why) } }
         "find" => { if st.find_unsure(args) is .Some(why) { return .Some(why) } }
         "set" => { if set_unsure(args) is .Some(why) { return .Some(why) } }
@@ -226,10 +232,15 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
             if args.len() < 2 { return .Some("shopt") }
         }
         "seq" => {
+            let ns: Vec<i64> = []
             for a in args {
                 let n: [u8] = a
                 if !only_digits(if n.len() > 1 && n[0] == '-' { n[1..] } else { n }) || n.len() > 9 { return .Some("seq $a") }
+                ns.push(std.num.parse_i64(a) ?? return .Some("seq $a"))
             }
+            let first = if ns.len() > 1 { ns[0] } else { 1 }
+            let step = if ns.len() > 2 { ns[1] } else { 1 }
+            if ns.is_empty() || ns.len() > 3 || step == 0 || (ns[ns.len() - 1] - first) / step > 50_000 { return .Some("a long seq") }
         }
         "cd" => if args.len() == 1 && args[0] == "-" { return .None }
         // Two different programs can describe the same difference in different ways.
@@ -242,10 +253,16 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
         }
         // What it prints for a match of nothing.
         "grep" | "egrep" => {
+            // What a word is at the edge of a pattern without letters.
+            for a in args {
+                if a.starts_with("-") && !a.starts_with("--") && a.contains("w") {
+                    for p in args { if !p.starts_with("-") && (p.contains("\\") || p.contains("*") || p.contains("?") || p.contains("{") || p.contains("[") || p.contains("(") || p.contains("|") || p.contains("^") || p.contains("$")) { return .Some("grep -w with a pattern") } }
+                }
+            }
             let only = false
             let empty = false
             for a in args {
-                if a.starts_with("-") && !a.starts_with("--") && a.contains("o") { only = true } else if a.contains("*") || a.contains("?") || a.contains("{") { empty = true }
+                if a.starts_with("-") && !a.starts_with("--") && a.contains("o") { only = true } else if a.contains("*") || a.contains("?") || a.contains("{") || a.contains("\\b") || a.contains("\\<") || a.contains("\\>") || a.contains("\\B") || a == "^" || a == "$" || a == "" { empty = true }
             }
             if only && empty { return .Some("grep -o that can match nothing") }
         }
@@ -259,6 +276,7 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
             }
             if !zero && (stdin.contains("'") || stdin.contains("\"") || stdin.contains("\\")) { return .Some("xargs with quotes") }
         }
+        "awk" | "gawk" if awk_unsure(args) => return .Some("awk with a rare separator or code")
         "awk" | "gawk" | "sed" | "jq" => { if program_unsure(name, args) is .Some(why) { return .Some(why) } }
         _ => {}
     }
@@ -317,6 +335,7 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
         if !is_ascii(stdin) || files == 0 && !st.vfs.wide.is_empty() { return .Some("letters outside ASCII") }
         for a in args { if !is_ascii(a) || st.vfs.is_wide(normalize_path(st.cwd, a)) { return .Some("letters outside ASCII") } }
     }
+    if one_of(name, ["grep", "egrep", "sed", "awk", "gawk"]) && st.regex_risky(name, args, stdin) { return .Some("a pattern that can take long") }
     if name == "nl" && files > 1 { return .Some("nl with two files") }
     if name == "uniq" && files > 1 { return .Some("uniq with two files") }
     if name == "sed" && sed_open_end(st, args, stdin) { return .Some("sed at the end of a file without a new line") }
@@ -326,6 +345,52 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
         for a in args { if !is_ascii(a) { return .Some("letters outside ASCII") } }
     }
     .None
+}
+
+/// Bloodkit looks for a pattern by trying, and gives up without a word after many steps or on a very long line. And where
+/// several alternatives fit it takes the first, while Linux takes the longest.
+fn ShellState.regex_risky(st: ShellState, name: str, args: Vec<str>, stdin: str) -> bool {
+    let repeats: u64 = 0
+    let either = false
+    let only = name != "grep" && name != "egrep"
+    for a in args {
+        if a == "-F" && name != "awk" && name != "gawk" { return false }
+        if a.starts_with("-") && !a.starts_with("--") && a.contains("o") && !only { only = true }
+        let inside = false
+        let after: u8 = 0
+        for i in 0..a.len() {
+            let c = a.byte(i)
+            if c == '*' || c == '+' || c == '{' || c == '?' {
+                repeats += 1
+                inside = true
+                // A repeated group that has a repeat or a choice in it.
+                if after == ')' && (inside && a.contains("(")) { return true }
+            }
+            if c == '|' { either = true }
+            after = c
+        }
+    }
+    if either && only && name != "awk" && name != "gawk" { return true }
+    if repeats == 0 { return false }
+    let longest = longest_line(stdin)
+    for a in args {
+        let path = normalize_path(st.cwd, a)
+        if st.vfs.read_bytes_view(path) is .Some(f) { longest = std.num.max(longest, longest_line(f.view_of())) } else if st.vfs.is_dir(path) || a == "." {
+            for k in st.vfs.files.keys_view() { if k.starts_with("$path/") && st.vfs.files.get_view(k) is .Some(f) { longest = std.num.max(longest, longest_line(f.view_of())) } }
+        }
+    }
+    longest > (if repeats == 1 { 4000 } else if repeats == 2 { 600 } else if repeats == 3 { 140 } else { 60 })
+}
+
+priv fn longest_line(d: [u8]) -> u64 {
+    let most: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        most = std.num.max(most, end - at)
+        at = end + 1
+    }
+    most
 }
 
 /// Would cp or mv put something in its own place, or in itself?
@@ -391,7 +456,12 @@ priv fn printf_unsure(args: Vec<str>) -> bool {
             if i == f.len() || !has("nt\\\"r", f.byte(i)) { return true }
             i += 1
         } else if c == '%' {
+            let from = i
             while i < f.len() && has("-0123456789.+ ", f.byte(i)) { i += 1 }
+            // Widths of up to three digits, and up to fifteen digits after the point.
+            let wide: str = f[from..i].clone()
+            let dot = wide.find(".") ?? wide.len()
+            if dot > 4 || (std.num.parse_u64(wide[std.num.min(dot + 1, wide.len())..]) ?? 0) > 15 { return true }
             if i == f.len() || !has("sdixXoc%f", f.byte(i)) { return true }
             i += 1
         }
@@ -473,6 +543,8 @@ priv fn program_unsure(name: str, args: Vec<str>) -> Option<str> {
         }
         for w in odd { if a.contains(w) { return .Some("$name with $w") } }
         if name != "jq" && awk_writes(a) { return .Some("$name that writes a file") }
+        // These can go on for long, and bloodkit then stops without a word.
+        for w in (if name == "jq" { ["range(", "repeat", "until", "while", "def ", "recurse", ".."] } else { ["while", "for(;", "for (;", "do", "printf \"%*", "function", "func "] }) { if a.contains(w) { return .Some("$name with $w") } }
     }
     .None
 }
@@ -495,6 +567,30 @@ fn refers_to_nothing(p: str, args: Vec<str>) -> bool {
         i += 1
     }
     most > groups
+}
+
+/// Awk has rules of its own for backslashes, and for what separates fields.
+fn awk_unsure(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a.starts_with("-F") {
+            let f = a[2..].clone()
+            if f.len() == 0 && i < args.len() {
+                f = args[i].clone()
+                i += 1
+            }
+            if f == "\\t" || f.len() == 1 && f != "\\" { continue }
+            for j in 0..f.len() { if has("\\[]().*+?{}|^$ ", f.byte(j)) { return true } }
+            continue
+        }
+        for j in 0..a.len() {
+            if a.byte(j) == '\\' && (j + 1 == a.len() || !has("nt\\/\".$()[]{}*+?|^", a.byte(j + 1)) && (j == 0 || a.byte(j - 1) != '\\')) { return true }
+        }
+        if a.contains("split(") && a.contains(",/") || a.contains(", /") && a.contains("split(") || a.contains("match(") { return true }
+    }
+    false
 }
 
 /// Does an awk program send what it prints to a file or a program?
@@ -536,6 +632,12 @@ priv fn bash_own(name: str) -> bool {
 /// In a pipe all commands run at once. If one lists files and a later one makes a file, the new file can be in the list.
 fn pipe_races(cmds: Vec<Command>) -> bool {
     let lists = false
+    // A command that stops early makes xargs complain, or not, depending on who is first.
+    for i in 1..cmds.len() {
+        if cmds[i - 1] is Command.Simple { cmd: a } && cmds[i] is Command.Simple { cmd: b } && a.args.len() > 0 && b.args.len() > 0 && a.args[0] is CmdArg.WordArg { word: x } && b.args[0] is CmdArg.WordArg { word: y } {
+            if unquoted_literal_text(x) == .Some("xargs") && one_of(unquoted_literal_text(y) ?? "", ["head", "awk", "sed", "true"]) { return true }
+        }
+    }
     for c in cmds {
         let writes = false
         let looks = true
