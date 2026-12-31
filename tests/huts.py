@@ -81,6 +81,8 @@ def _():
     eq(call('GET', f'/huts/{h}/files?path=b%20c.bin', raw=True)[1], d)
     eq(call('PUT', f'/huts/{h}/files?path=n/e/w', b'x' * 9_000_000, raw=True)[0], 204); eq(run(h, 'wc -c n/e/w')['out'], '9000000 n/e/w\n')
     eq(call('GET', f'/huts/{h}/files?path=nope', raw=True)[0], 404); end(h)
+    h = new(cmd='echo x > x'); eq(call('GET', f'/huts/{h}/files?path=nope', raw=True)[0], 404); eq(lives(h), 'simulated')
+    eq(call('GET', f'/huts/{h}/files?path=/etc/hostname', raw=True)[1], b'hut\n'); eq(lives(h), 'linux'); eq(run(h, 'cat x')['out'], 'x\n'); end(h)
 @test
 def _():
     "many commands in one hut at the same time"

@@ -1,0 +1,105 @@
+{
+ "load before": 11.04150390625,
+ "simulated: new hut + first command": {
+  "median": 0.104,
+  "p95": 0.169,
+  "min": 0.093,
+  "max": 3.269,
+  "n": 400
+ },
+ "simulated: next command": {
+  "median": 0.082,
+  "p95": 0.091,
+  "min": 0.071,
+  "max": 0.191,
+  "n": 1000
+ },
+ "Linux: new hut + first command, a machine was waiting": {
+  "median": 2.357,
+  "p95": 3.625,
+  "min": 2.155,
+  "max": 4.282,
+  "n": 40
+ },
+ "Linux: the same, a machine had to be made": {
+  "median": 13.305,
+  "p95": 14.429,
+  "min": 2.339,
+  "max": 14.744,
+  "n": 20
+ },
+ "from simulated to Linux, with 20 files, and run Python": {
+  "median": 15.738,
+  "p95": 18.927,
+  "min": 13.346,
+  "max": 19.407,
+  "n": 30
+ },
+ "Linux: bash": {
+  "median": 2.48,
+  "p95": 3.468,
+  "min": 1.341,
+  "max": 5.665,
+  "n": 40
+ },
+ "Linux: Python starts": {
+  "median": 6.993,
+  "p95": 8.698,
+  "min": 6.803,
+  "max": 8.956,
+  "n": 40
+ },
+ "Linux: Node starts": {
+  "median": 16.094,
+  "p95": 19.021,
+  "min": 13.621,
+  "max": 20.325,
+  "n": 40
+ },
+ "Linux: git": {
+  "median": 1.936,
+  "p95": 3.982,
+  "min": 1.801,
+  "max": 4.12,
+  "n": 40
+ },
+ "Linux: copy of a running hut + first command": {
+  "median": 307.26,
+  "p95": 434.279,
+  "min": 276.622,
+  "max": 462.657,
+  "n": 20
+ },
+ "Linux: asleep, and awake + first command": {
+  "median": 6.61,
+  "p95": 76.135,
+  "min": 4.52,
+  "max": 105.299,
+  "n": 15
+ },
+ "100 at once, simulated: new hut + first command": {
+  "median": 6.273,
+  "p95": 10.9,
+  "min": 0.168,
+  "max": 13.428,
+  "n": 300
+ },
+ "100 at once, simulated: until the last": [
+  10.6,
+  9.8,
+  13.1
+ ],
+ "100 at once, Linux: new hut + first command": {
+  "median": 224.792,
+  "p95": 301.424,
+  "min": 4.963,
+  "max": 317.338,
+  "n": 300
+ },
+ "100 at once, Linux: until the last": [
+  323.4,
+  267.5,
+  255.2
+ ],
+ "load after": 8.849609375
+}

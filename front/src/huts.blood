@@ -287,7 +287,8 @@ pub fn get_file(id: str, path: str) -> Option<Vec<u8>> needs { Yard, Shells, std
     let .Some(h) = Yard.enter(id) else { fail Gone {} }
     defer Yard.leave(id)
     let from = full(path)
-    if h.place is .Quick { shell, life } && life == Shells.life(shell) {
+    // Files of Linux itself are only there in Linux.
+    if h.place is .Quick { shell, life } && life == Shells.life(shell) && (from.starts_with("/work/") || from.starts_with("/tmp/") || h.only == "simulated") {
         let r = try Shells.ask(shell, bloodhut.wire.GET, h.number, [std.bytes.of_str(from)])
         if r is .Ok(m) { return if m.kind == bloodhut.wire.DONE { m.parts.get_cloned(0) } else { .None } }
     }
