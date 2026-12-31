@@ -23,8 +23,14 @@ pub struct Said {
 
 pub const HOME: [str; 6] = ["HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/bash", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"]
 
-/// Steps a simulated hut remembers. After that it becomes Linux, rather than remembering more and more.
-priv const STORY: u64 = 2000
+/// What a simulated hut remembers, in steps and in bytes. With more it becomes Linux.
+priv const STEPS: u64 = 2000
+priv const BYTES: u64 = 32 * 1024 * 1024
+
+priv fn long_story(id: str) -> bool needs { Yard } {
+    let (steps, bytes) = Yard.told(id)
+    steps >= STEPS || bytes >= BYTES
+}
 
 priv fn seconds() -> Vec<u8> needs { std.sys.Clock } { std.bytes.of_str("${std.sys.Clock.wall().ns / 1_000_000_000}") }
 
@@ -89,17 +95,19 @@ pub fn run_in(id: str, script: str, timeout_ms: u64) -> Said needs { Yard, Shell
     {
         defer Yard.leave(id)
         if h.place is .Quick { shell, life } {
-            let m: Result<bloodhut.wire.Message, Broke> = if life != Shells.life(shell) { .Err(Broke {}) } else { try Shells.ask(shell, bloodhut.wire.RUN, h.number, [std.bytes.of_str(script), seconds()]) }
-            if m is .Ok(a) && a.kind == bloodhut.wire.DONE && h.story.len() < STORY {
+            let full = long_story(id)
+            // Not after the command ran: it would then happen twice.
+            let m: Result<bloodhut.wire.Message, Broke> = if full || life != Shells.life(shell) { .Err(Broke {}) } else { try Shells.ask(shell, bloodhut.wire.RUN, h.number, [std.bytes.of_str(script), seconds()]) }
+            if m is .Ok(a) && a.kind == bloodhut.wire.DONE {
                 h.cwd = a.text(1)
                 h.runs += 1
                 h.quick_runs += 1
                 h.used = millis()
-                h.story.push(.Run { script: script.clone() })
+                Yard.tell(id, .Run { script: script.clone() }, script.len())
                 Yard.keep(h)
                 return Said { code: a.number(0), out: a.text(2), err: a.text(3), cwd: h.cwd, ran: "simulated", us: (std.perf.now_ns() - t0) / 1000 }
             }
-            why = if m is .Ok(a) { a.text(0) } else { "the simulation broke" }
+            why = if m is .Ok(a) { a.text(0) } else if full { "a long history" } else { "the simulation broke" }
             if h.only == "simulated" { return Said { code: -1, out: "", err: "", cwd: h.cwd, ran: "nowhere", us: (std.perf.now_ns() - t0) / 1000, moved: why } }
             carried = move_in(mut h)?
             Yard.keep(h)
@@ -108,7 +116,10 @@ pub fn run_in(id: str, script: str, timeout_ms: u64) -> Said needs { Yard, Shell
             wake(mut h)?
             Yard.keep(h)
         }
+        Yard.begin(id)
     }
+    let ended = ""
+    defer Yard.done(id, ended)
     // Several commands at the same time are fine in Linux.
     let machine = if h.place is .Linux { machine } { machine.clone() } else { "" }
     let env = h.env.clone()
@@ -123,7 +134,7 @@ pub fn run_in(id: str, script: str, timeout_ms: u64) -> Said needs { Yard, Shell
     }
     let r = linux().run(machine, cmd, env, h.cwd, "", timeout_ms)?
     let (err, cwd) = split_cwd(r.stderr)
-    Yard.ended(id, cwd)
+    ended = cwd.clone()
     Said { code: if r.timed_out { 124 } else { r.exit_code }, out: r.stdout, err, cwd: if cwd.len() > 0 { cwd } else { h.cwd }, ran: "linux", us: (std.perf.now_ns() - t0) / 1000, moved: why, timed_out: r.timed_out }
 }
 
@@ -158,7 +169,7 @@ priv fn move_in(mut h: Hut) -> Option<str> needs { Yard, Shells, std.sys.Clock, 
             // Its program broke. Everything that happened in the hut happens again, in Linux.
             _ => {
                 h.cwd = "/work"
-                for s in h.story {
+                for s in Yard.story(h.id).steps {
                     match s {
                         .Put { path, data } => linux().put(machine, path, data)?
                         .Run { script } => {
@@ -174,7 +185,7 @@ priv fn move_in(mut h: Hut) -> Option<str> needs { Yard, Shells, std.sys.Clock, 
         }
     }
     h.place = .Linux { machine }
-    h.story = []
+    Yard.forget(h.id)
     cwd
 }
 
@@ -190,9 +201,10 @@ priv fn wake(mut h: Hut) needs { Yard, Where, std.sys.Unix, std.sys.Net } fails 
 pub fn sleep_hut(id: str) -> Hut needs { Yard, Where, std.sys.Unix, std.sys.Net } fails { Trouble, Gone } {
     let .Some(h) = Yard.enter(id) else { fail Gone {} }
     defer Yard.leave(id)
+    if h.active > 0 { fail trouble("A command is running in this hut.") }
     if h.place is .Linux { machine } {
         linux().save(machine, saved_name(id))?
-        linux().end(machine)?
+        let _ = try linux().end(machine)
         h.place = .Asleep
         Yard.keep(h)
     }
@@ -208,12 +220,13 @@ pub fn fork_hut(id: str, count: u64) -> Vec<Hut> needs { Yard, Shells, std.sys.C
     let copies: Vec<Hut> = []
     for _ in 0..count {
         let number = Yard.next()
-        copies.push(Hut { id: name_of(number), number, made: now, used: now, runs: 0, quick_runs: 0, ..h.clone() })
+        copies.push(Hut { id: name_of(number), number, made: now, used: now, runs: 0, quick_runs: 0, active: 0, ..h.clone() })
     }
     if h.place is .Quick { shell, life } && life == Shells.life(shell) {
         for c in copies {
             let r = Shells.ask(shell, bloodhut.wire.FORK, h.number, [std.bytes.of_str("${c.number}")]) ?? fail trouble("The simulation broke.")
             if r.kind != bloodhut.wire.DONE { fail trouble("The simulation lost this hut.") }
+            Yard.retell(id, c.id)
         }
     } else {
         if h.place is .Quick { .. } {
@@ -224,7 +237,6 @@ pub fn fork_hut(id: str, count: u64) -> Vec<Hut> needs { Yard, Shells, std.sys.C
         for i in 0..copies.len() {
             copies[i].place = .Linux { machine: machines.get_cloned(i) ?? fail trouble("There weren't enough machines.") }
             copies[i].cwd = h.cwd.clone()
-            copies[i].story = []
         }
     }
     for c in copies { Yard.keep(c) }
@@ -253,11 +265,10 @@ pub fn put_file(id: str, path: str, data: Vec<u8>) needs { Yard, Shells, std.sys
     let .Some(h) = Yard.enter(id) else { fail Gone {} }
     defer Yard.leave(id)
     let to = full(path)
-    if h.place is .Quick { shell, life } && life == Shells.life(shell) {
+    if h.place is .Quick { shell, life } && life == Shells.life(shell) && !long_story(id) {
         let r = try Shells.ask(shell, bloodhut.wire.PUT, h.number, [std.bytes.of_str(to), data.clone(), seconds()])
         if r is .Ok(m) && m.kind == bloodhut.wire.DONE {
-            h.story.push(.Put { path: to, data: data.clone() })
-            Yard.keep(h)
+            Yard.tell(id, .Put { path: to, data: data.clone() }, data.len())
             return
         }
     }

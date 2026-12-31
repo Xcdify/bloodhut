@@ -175,7 +175,7 @@ priv fn look_after(sleep_after: u64, stop: std.sync.Atomic<bool>) needs { Yard, 
         for s in Yard.discarded() { let _ = try linux().forget(s) }
         let now = std.sys.Clock.now() / 1_000_000
         for h in Yard.all() {
-            if h.place is .Linux { .. } && sleep_after > 0 && now > h.used + sleep_after * 1000 { let _: Option<Hut> = try sleep_hut(h.id) }
+            if h.place is .Linux { .. } && h.active == 0 && sleep_after > 0 && now > h.used + sleep_after * 1000 { let _: Option<Hut> = try sleep_hut(h.id) }
         }
     }
 }

@@ -28,7 +28,14 @@ pub struct Hut {
     used: u64 = 0
     runs: u64 = 0
     quick_runs: u64 = 0
-    story: Vec<Step> = []
+    /// Commands that run in it right now. It can't be put to sleep then.
+    active: u64 = 0
+}
+
+/// What happened in a simulated hut, and how many bytes that takes.
+pub struct Story {
+    steps: Vec<Step> = []
+    bytes: u64 = 0
 }
 
 pub fn Hut.where_(h: Hut) -> str {
@@ -46,8 +53,17 @@ pub shareable service Yard {
     fn leave(id: str)
     fn keep(h: Hut)
     fn drop(id: str)
-    /// A run in Linux ended in this folder.
-    fn ended(id: str, cwd: str)
+    /// Adds to what happened in a simulated hut.
+    fn tell(id: str, step: Step, bytes: u64)
+    fn story(id: str) -> Story
+    /// How much that is: steps and bytes.
+    fn told(id: str) -> (u64, u64)
+    fn forget(id: str)
+    /// The same story for a copy.
+    fn retell(from: str, to: str)
+    /// A command begins in Linux, and ends. `cwd` is the folder in which it ended, if that is known.
+    fn begin(id: str)
+    fn done(id: str, cwd: str)
     fn all() -> Vec<Hut>
     fn next() -> u64
     fn take_warm() -> Option<str>
@@ -60,6 +76,7 @@ pub shareable service Yard {
 
 priv struct Book {
     huts: Map<str, Hut> = Map.new<str, Hut>()
+    stories: Map<str, Story> = Map.new<str, Story>()
     busy: Set<str> = Set.new<str>()
     warm: Vec<str> = []
     rubbish: Vec<str> = []
@@ -83,15 +100,42 @@ pub layer Yard.Here: Yard needs { std.sys.Clock } {
         }
     }
     fn leave(id: str) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.busy.remove(id) } }) }
-    fn keep(h: Hut) { std.sync.Shared.with_mutex(book, { mut b => b.huts.insert(h.id.clone(), h.clone()) }) }
-    fn drop(id: str) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.huts.remove(id) } }) }
-    fn ended(id: str, cwd: str) {
+    fn keep(h: Hut) {
+        std.sync.Shared.with_mutex(book, { mut b =>
+            let k = h.clone()
+            // Others may have begun or ended a command since this copy was made.
+            k.active = if b.huts.get_view(h.id) is .Some(old) { old.active } else { 0 }
+            b.huts.insert(h.id.clone(), k)
+        })
+    }
+    fn drop(id: str) {
+        std.sync.Shared.with_mutex(book, { mut b =>
+            let _ = b.huts.remove(id)
+            let _ = b.stories.remove(id)
+        })
+    }
+    fn tell(id: str, step: Step, bytes: u64) {
+        std.sync.Shared.with_mutex(book, { mut b =>
+            if !b.stories.contains(id) { b.stories.insert(id.clone(), Story {}) }
+            let _ = b.stories.modify(id, { mut s =>
+                s.steps.push(step.clone())
+                s.bytes += bytes
+            })
+        })
+    }
+    fn story(id: str) -> Story { std.sync.Shared.with_mutex(book, { b => b.stories.lookup(id) ?? Story {} }) }
+    fn told(id: str) -> (u64, u64) { std.sync.Shared.with_mutex(book, { b => if b.stories.get_view(id) is .Some(s) { (s.steps.len(), s.bytes) } else { (0, 0) } }) }
+    fn forget(id: str) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.stories.remove(id) } }) }
+    fn retell(from: str, to: str) { std.sync.Shared.with_mutex(book, { mut b => if b.stories.lookup(from) is .Some(s) { b.stories.insert(to.clone(), s) } }) }
+    fn begin(id: str) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.huts.modify(id, { mut h => h.active += 1 }) } }) }
+    fn done(id: str, cwd: str) {
         let now = std.sys.Clock.now() / 1_000_000
         std.sync.Shared.with_mutex(book, { mut b =>
             let _ = b.huts.modify(id, { mut h =>
                 if cwd.len() > 0 { h.cwd = cwd.clone() }
                 h.used = now
                 h.runs += 1
+                if h.active > 0 { h.active -= 1 }
             })
         })
     }

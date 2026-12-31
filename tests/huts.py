@@ -100,6 +100,20 @@ def _():
     h = new(internet=False, only='linux'); r = run(h, 'curl -s -m 2 https://deb.debian.org/ || echo no'); eq(r['out'], 'no\n'); end(h)
 @test
 def _():
+    "a long history ends in Linux, and nothing happens twice"
+    h = new()
+    for i in range(2010): r = run(h, 'echo x >> log')
+    eq(lives(h), 'linux'); eq(run(h, 'wc -l < log')['out'], '2010\n'); end(h)
+    h = new(); d = b'y' * 4_000_000
+    for i in range(12): call('PUT', f'/huts/{h}/files?path=f', d + b'%d' % i, raw=True)
+    eq(lives(h), 'linux'); eq(run(h, 'tail -c 2 f')['out'], '11'); end(h)
+@test
+def _():
+    "a hut in which a command runs is not put to sleep"
+    h = new(only='linux'); t = threading.Thread(target=run, args=(h, 'sleep 1; echo ok > /work/ok')); t.start(); time.sleep(.3)
+    eq(call('POST', f'/huts/{h}/sleep', raw=True)[0], 500); t.join(); eq(call('POST', f'/huts/{h}/sleep')['lives'], 'asleep'); eq(run(h, 'cat ok')['out'], 'ok\n'); end(h)
+@test
+def _():
     "strangers and nonsense are refused"
     c = http.client.HTTPConnection('localhost', PORT); c.request('GET', '/huts', headers={'Origin': 'https://evil.example'}); eq(c.getresponse().status, 403)
     c = http.client.HTTPConnection('localhost', PORT); c.request('GET', '/huts', headers={'Host': 'evil.example'}); eq(c.getresponse().status, 403)
