@@ -1,0 +1,1140 @@
+namespace bloodkit
+
+@derive(std.Json)
+pub struct SessionConfig {
+    cwd: str = "/work"
+    files: Vec<FileEntry> = []
+    env: Vec<EnvEntry> = []
+    limits: SandboxLimits = SandboxLimits {}
+    policy: GuardPolicy = GuardPolicy {}
+    virtual_epoch: i64 = 1700000000
+}
+
+@derive(std.Json)
+pub struct ExecRequest {
+    script: str
+    stdin: str = ""
+}
+
+@derive(std.Json)
+pub struct SessionSnapshot {
+    cwd: str
+    files: Vec<FileEntry> = []
+    env: Vec<EnvEntry> = []
+    cumulative_changes: Vec<ChangeEntry> = []
+}
+
+@derive(std.Json)
+pub struct SessionExecResponse {
+    ok: bool = true
+    exit_code: i32 = 0
+    stdout: str = ""
+    stderr: str = ""
+    changes: Vec<ChangeEntry> = []
+    cwd: str = "/work"
+    stdout_truncated: bool = false
+    stderr_truncated: bool = false
+}
+
+@derive(std.Json)
+pub struct SessionSnapshotWire {
+    ok: bool = true
+    cwd: str
+    files: Vec<FileEntry> = []
+    env: Vec<EnvEntry> = []
+    changes: Vec<ChangeEntry> = []
+    cumulative_changes: Vec<ChangeEntry> = []
+}
+
+@derive(std.Json)
+pub struct SessionOkResponse {
+    ok: bool = true
+    cwd: str = "/work"
+}
+
+@derive(Copy, std.Json)
+pub struct SessionCloseResponse {
+    ok: bool = true
+}
+
+@derive(std.Json)
+pub struct SessionErrorResponse {
+    ok: bool = false
+    error: str
+}
+
+@derive(std.Json)
+pub struct SessionRpcRequest {
+    op: str
+    cwd: str = "/work"
+    files: Vec<FileEntry> = []
+    env: Vec<EnvEntry> = []
+    limits: SandboxLimits = SandboxLimits {}
+    policy: GuardPolicy = GuardPolicy {}
+    virtual_epoch: i64 = 1700000000
+    script: str = ""
+    stdin: str = ""
+}
+
+pub struct SessionRpcReply {
+    json: str
+    should_close: bool
+}
+
+pub struct Session {
+    config: SessionConfig
+    state: ShellState
+    pending_output: str
+    pending_raw_output: Vec<u8> = []
+}
+
+pub fn Session.new(cfg: SessionConfig) -> Session {
+    let norm_cwd = normalize_path("/", cfg.cwd)
+    let saved_cfg = SessionConfig {
+        cwd: norm_cwd.clone()
+        files: cfg.files.clone()
+        env: cfg.env.clone()
+        limits: cfg.limits
+        policy: cfg.policy.clone()
+        virtual_epoch: cfg.virtual_epoch
+    }
+    let st = ShellState.new_with_config(
+        norm_cwd,
+        saved_cfg.files,
+        saved_cfg.env,
+        saved_cfg.limits,
+        saved_cfg.policy,
+        saved_cfg.virtual_epoch
+    )
+    Session {
+        config: saved_cfg
+        state: st
+        pending_output: ""
+        pending_raw_output: []
+    }
+}
+
+pub fn Session.from_json(raw: str) -> Session fails { std.json.Bad } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Session.new(SessionConfig {})
+    }
+    let cfg = std.json.decode<SessionConfig>(trimmed)?
+    Session.new(cfg)
+}
+
+pub fn Session.cwd(s: Session) -> str {
+    s.state.cwd.clone()
+}
+
+priv fn Session.exec_borrowed(mut s: Session, script: str, stdin: str) -> RunResponse {
+    s.state.steps = 0
+    s.state.loop_iters = 0
+    s.state.stdout_truncated = false
+    s.state.stderr_truncated = false
+    if !s.state.local_frames.is_empty() {
+        s.state.local_frames.clear()
+    }
+    s.state.call_depth = 0
+    s.state.loop_depth = 0
+
+    s.state.vfs.begin_journal()
+    let res = s.state.eval_script_cached(script, stdin)
+    let changes = s.state.vfs.finish_journal_changes()
+    RunResponse {
+        exit_code: res.exit_code
+        stdout: res.stdout
+        stderr: res.stderr
+        changes
+        stdout_truncated: s.state.stdout_truncated
+        stderr_truncated: s.state.stderr_truncated
+    }
+}
+
+pub fn Session.exec(mut s: Session, req: ExecRequest) -> RunResponse {
+    s.exec_borrowed(req.script, req.stdin)
+}
+
+pub fn Session.reset(mut s: Session) -> () {
+    s.state = ShellState.new_with_config(
+        s.config.cwd,
+        s.config.files,
+        s.config.env,
+        s.config.limits,
+        s.config.policy,
+        s.config.virtual_epoch
+    )
+    s.pending_output = ""
+    s.pending_raw_output.clear()
+}
+
+pub fn Session.snapshot(s: Session) -> SessionSnapshot {
+    let files = collect_vfs_files(s.state.vfs.root, s.state.vfs.files)
+    let env = collect_exported_env(s.state)
+    let cumulative_changes = diff_file_maps(s.state.vfs.root, s.state.vfs.initial, s.state.vfs.files)
+    SessionSnapshot {
+        cwd: s.state.cwd.clone()
+        files
+        env
+        cumulative_changes
+    }
+}
+
+pub fn Session.exec_json(mut s: Session, raw: str) -> str {
+    let req = try {
+        std.json.decode<ExecRequest>(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(SessionErrorResponse { error: "bloodkit: invalid JSON exec request" })
+        }
+    }
+    let resp = s.exec(req)
+    std.json.encode(SessionExecResponse {
+        ok: true
+        exit_code: resp.exit_code
+        stdout: resp.stdout
+        stderr: resp.stderr
+        changes: resp.changes
+        cwd: s.state.cwd.clone()
+        stdout_truncated: resp.stdout_truncated
+        stderr_truncated: resp.stderr_truncated
+    })
+}
+
+pub fn Session.snapshot_json(s: Session) -> str {
+    let snap = s.snapshot()
+    std.json.encode(SessionSnapshotWire {
+        ok: true
+        cwd: snap.cwd
+        files: snap.files
+        env: snap.env
+        changes: snap.cumulative_changes.clone()
+        cumulative_changes: snap.cumulative_changes
+    })
+}
+
+pub fn Session.set_pending_output(mut s: Session, move out: str) -> () {
+    s.pending_output = out
+}
+
+pub fn Session.take_pending_output(mut s: Session) -> str {
+    std.mem.replace(mut s.pending_output, "")
+}
+
+pub fn Session.pending_output_len(s: Session) -> u64 {
+    s.pending_output.len()
+}
+
+pub fn Session.set_pending_raw_output(mut s: Session, move out: Vec<u8>) -> () {
+    s.pending_raw_output = out
+}
+
+pub fn Session.take_pending_raw_output(mut s: Session) -> Vec<u8> {
+    std.mem.replace<Vec<u8>>(mut s.pending_raw_output, [])
+}
+
+pub fn Session.pending_raw_output_len(s: Session) -> u64 {
+    s.pending_raw_output.len()
+}
+
+pub fn Session.clear_pending_raw_output(mut s: Session) -> () {
+    s.pending_raw_output.clear()
+}
+
+// Binary wire response header (24 bytes, all little-endian):
+//   [0..4]   exit_code:     i32 LE
+//   [4..8]   flags:         u32 LE (bit0=stdout_truncated, bit1=stderr_truncated, bit2=error)
+//   [8..12]  stdout_len:    u32 LE
+//   [12..16] stderr_len:    u32 LE
+//   [16..20] cwd_len:       u32 LE
+//   [20..24] changes_count: u32 LE
+// Body:
+//   [stdout bytes][stderr bytes][cwd bytes]
+//   followed by changes_count entries, each:
+//     [path_len: u32 LE][deleted: u8][encoding: u8 (0=utf8, 1=base64, 2=hex)][content_len: u32 LE][path bytes][content bytes]
+priv fn append_raw_exec_error(mut out: std.bytes.Bytes, exit_code: i32, err_msg: str, cwd: str) -> () {
+    out.push_u32_le(std.i32.cast_unsigned(exit_code))
+    out.push_u32_le(4u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(err_msg.len().to_u32())
+    out.push_u32_le(cwd.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_str(err_msg)
+    out.push_str(cwd)
+}
+
+pub fn encode_raw_exec_error(exit_code: i32, err_msg: str, cwd: str) -> Vec<u8> {
+    let total = 24 + err_msg.len() + cwd.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    append_raw_exec_error(mut out, exit_code, err_msg, cwd)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_raw_batch_error(exit_code: i32, err_msg: str, cwd: str) -> Vec<u8> {
+    let total = 4 + 24 + err_msg.len() + cwd.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(1u32)
+    append_raw_exec_error(mut out, exit_code, err_msg, cwd)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn raw_exec_response_size(resp: RunResponse, cwd: str) -> u64 {
+    let total: u64 = 24 + resp.stdout.len() + resp.stderr.len() + cwd.len()
+    if !resp.changes.is_empty() {
+        for ch in resp.changes {
+            total += 10 + ch.path.len()
+            if !ch.deleted {
+                total += ch.content.len()
+            }
+        }
+    }
+    total
+}
+
+priv fn append_raw_exec_response(mut out: std.bytes.Bytes, resp: RunResponse, cwd: str) -> () {
+    let flags: u32 = (if resp.stdout_truncated { 1u32 } else { 0u32 })
+        | (if resp.stderr_truncated { 2u32 } else { 0u32 })
+    out.push_u32_le(std.i32.cast_unsigned(resp.exit_code))
+    out.push_u32_le(flags)
+    out.push_u32_le(resp.stdout.len().to_u32())
+    out.push_u32_le(resp.stderr.len().to_u32())
+    out.push_u32_le(cwd.len().to_u32())
+    out.push_u32_le(resp.changes.len().to_u32())
+    if !resp.stdout.is_empty() {
+        out.push_str(resp.stdout)
+    }
+    if !resp.stderr.is_empty() {
+        out.push_str(resp.stderr)
+    }
+    if !cwd.is_empty() {
+        out.push_str(cwd)
+    }
+    if !resp.changes.is_empty() {
+        for ch in resp.changes {
+            out.push_u32_le(ch.path.len().to_u32())
+            if ch.deleted {
+                out.push_byte(1u8)
+                out.push_byte(0u8)
+                out.push_u32_le(0u32)
+                out.push_str(ch.path)
+            } else {
+                out.push_byte(0u8)
+                out.push_byte(0u8)
+                out.push_u32_le(ch.content.len().to_u32())
+                out.push_str(ch.path)
+                if !ch.content.is_empty() {
+                    out.push_str(ch.content)
+                }
+            }
+        }
+    }
+}
+
+priv fn encode_raw_exec_response(resp: RunResponse, cwd: str) -> Vec<u8> {
+    let total = raw_exec_response_size(resp, cwd)
+    let out = std.bytes.Bytes.with_capacity(total)
+    append_raw_exec_response(mut out, resp, cwd)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Session.exec_raw_parts(mut s: Session, script: str, stdin: str) -> Vec<u8> {
+    let resp = s.exec_borrowed(script, stdin)
+    encode_raw_exec_response(resp, s.state.cwd)
+}
+
+// Binary wire request format (all little-endian):
+//   [script_len: u32 LE][stdin_len: u32 LE][script UTF-8 bytes][stdin UTF-8 bytes]
+pub fn Session.exec_raw_binary(mut s: Session, input: [u8]) -> Vec<u8> {
+    if input.len() < 8 {
+        return encode_raw_exec_error(
+            2,
+            "bloodkit: malformed binary exec request (truncated header)\n",
+            s.state.cwd
+        )
+    }
+    let script_len = std.bytes.load_u32_le(input, 0).to_u64()
+    let stdin_len = std.bytes.load_u32_le(input, 4).to_u64()
+    let body_len = input.len() - 8
+    if script_len > body_len || stdin_len > body_len - script_len || script_len + stdin_len != body_len {
+        return encode_raw_exec_error(
+            2,
+            "bloodkit: malformed binary exec request (length mismatch)\n",
+            s.state.cwd
+        )
+    }
+    let script_end = 8 + script_len
+    let script = if script_len == 0 {
+        ""
+    } else {
+        try {
+            std.text.from_utf8_slice(input[8..script_end])?
+        } catch {
+            std.Malformed { .. } => {
+                return encode_raw_exec_error(
+                    2,
+                    "bloodkit: invalid UTF-8 script in binary exec request\n",
+                    s.state.cwd
+                )
+            }
+        }
+    }
+    let stdin_end = script_end + stdin_len
+    let stdin = if stdin_len == 0 {
+        ""
+    } else {
+        try {
+            std.text.from_utf8_slice(input[script_end..stdin_end])?
+        } catch {
+            std.Malformed { .. } => {
+                return encode_raw_exec_error(
+                    2,
+                    "bloodkit: invalid UTF-8 stdin in binary exec request\n",
+                    s.state.cwd
+                )
+            }
+        }
+    }
+    let resp = s.exec_borrowed(script, stdin)
+    encode_raw_exec_response(resp, s.state.cwd)
+}
+
+// Binary batch wire request format (all little-endian):
+//   [count: u32 LE]
+//   followed by count entries of:
+//     [script_len: u32 LE][stdin_len: u32 LE][script UTF-8 bytes][stdin UTF-8 bytes]
+//
+// Binary batch wire response format (all little-endian):
+//   [count: u32 LE]
+//   followed by count standard 24-byte-header raw exec response frames.
+//   Malformed batch requests return [1u32 LE] followed by 1 error frame (exit_code=2, flags=4).
+pub fn Session.exec_batch_raw_binary(mut s: Session, input: [u8]) -> Vec<u8> {
+    if input.len() < 4 {
+        return encode_raw_batch_error(
+            2,
+            "bloodkit: malformed binary batch request (truncated header)\n",
+            s.state.cwd
+        )
+    }
+    let count_u32 = std.bytes.load_u32_le(input, 0)
+    let count = count_u32.to_u64()
+    if count == 0 {
+        if input.len() != 4 {
+            return encode_raw_batch_error(
+                2,
+                "bloodkit: malformed binary batch request (trailing bytes)\n",
+                s.state.cwd
+            )
+        }
+        return [0u8, 0u8, 0u8, 0u8]
+    }
+    let body_len = input.len() - 4
+    if count > body_len / 8 {
+        return encode_raw_batch_error(
+            2,
+            "bloodkit: malformed binary batch request (length mismatch)\n",
+            s.state.cwd
+        )
+    }
+
+    // Pass 1: validate all entry lengths and UTF-8 in-place before mutating session state.
+    let check_pos: u64 = 4
+    for _ in 0..count {
+        if check_pos > input.len() || input.len() - check_pos < 8 {
+            return encode_raw_batch_error(
+                2,
+                "bloodkit: malformed binary batch request (truncated entry header)\n",
+                s.state.cwd
+            )
+        }
+        let slen = std.bytes.load_u32_le(input, check_pos).to_u64()
+        let ilen = std.bytes.load_u32_le(input, check_pos + 4).to_u64()
+        check_pos += 8
+        let rem = input.len() - check_pos
+        if slen > rem || ilen > rem - slen {
+            return encode_raw_batch_error(
+                2,
+                "bloodkit: malformed binary batch request (entry length mismatch)\n",
+                s.state.cwd
+            )
+        }
+        if slen > 0 {
+            try {
+                std.bytes.validate_utf8(input[check_pos..(check_pos + slen)])?
+            } catch {
+                std.Malformed { .. } => {
+                    return encode_raw_batch_error(
+                        2,
+                        "bloodkit: invalid UTF-8 script in binary batch request\n",
+                        s.state.cwd
+                    )
+                }
+            }
+        }
+        check_pos += slen
+        if ilen > 0 {
+            try {
+                std.bytes.validate_utf8(input[check_pos..(check_pos + ilen)])?
+            } catch {
+                std.Malformed { .. } => {
+                    return encode_raw_batch_error(
+                        2,
+                        "bloodkit: invalid UTF-8 stdin in binary batch request\n",
+                        s.state.cwd
+                    )
+                }
+            }
+        }
+        check_pos += ilen
+    }
+    if check_pos != input.len() {
+        return encode_raw_batch_error(
+            2,
+            "bloodkit: malformed binary batch request (trailing bytes)\n",
+            s.state.cwd
+        )
+    }
+
+    // Pass 2: execute all commands sequentially into one pre-sized Bytes buffer,
+    // reusing scratch script/stdin string blocks to avoid per-command heap churn.
+    let est_cap: u64 = 4 + count * 96
+    let out = std.bytes.Bytes.with_capacity(est_cap)
+    out.push_u32_le(count_u32)
+
+    let script_buf = std.text.with_capacity(256)
+    let stdin_buf = std.text.with_capacity(64)
+    let pos: u64 = 4
+    for _ in 0..count {
+        let slen = std.bytes.load_u32_le(input, pos).to_u64()
+        let ilen = std.bytes.load_u32_le(input, pos + 4).to_u64()
+        pos += 8
+        std.text.clear(mut script_buf)
+        if slen > 0 {
+            try {
+                std.text.push_utf8(mut script_buf, input[pos..(pos + slen)])?
+            } catch {
+                std.Malformed { .. } => {
+                    return encode_raw_batch_error(
+                        2,
+                        "bloodkit: invalid UTF-8 script in binary batch request\n",
+                        s.state.cwd
+                    )
+                }
+            }
+        }
+        pos += slen
+        if !stdin_buf.is_empty() {
+            std.text.clear(mut stdin_buf)
+        }
+        if ilen > 0 {
+            try {
+                std.text.push_utf8(mut stdin_buf, input[pos..(pos + ilen)])?
+            } catch {
+                std.Malformed { .. } => {
+                    return encode_raw_batch_error(
+                        2,
+                        "bloodkit: invalid UTF-8 stdin in binary batch request\n",
+                        s.state.cwd
+                    )
+                }
+            }
+        }
+        pos += ilen
+        let resp = s.exec_borrowed(script_buf, stdin_buf)
+        append_raw_exec_response(mut out, resp, s.state.cwd)
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn session_rpc_handle(mut sess: Session, raw_line: str) -> SessionRpcReply {
+    let req = try {
+        std.json.decode<SessionRpcRequest>(raw_line)?
+    } catch {
+        std.json.Bad { .. } => {
+            return SessionRpcReply {
+                json: std.json.encode(SessionErrorResponse { error: "bloodkit: invalid JSON request" })
+                should_close: false
+            }
+        }
+    }
+    if req.op == "init" {
+        sess = Session.new(SessionConfig {
+            cwd: req.cwd
+            files: req.files
+            env: req.env
+            limits: req.limits
+            policy: req.policy
+            virtual_epoch: req.virtual_epoch
+        })
+        return SessionRpcReply {
+            json: std.json.encode(SessionOkResponse { ok: true, cwd: sess.cwd() })
+            should_close: false
+        }
+    }
+    if req.op == "exec" {
+        let resp = sess.exec(ExecRequest {
+            script: req.script
+            stdin: req.stdin
+        })
+        return SessionRpcReply {
+            json: std.json.encode(SessionExecResponse {
+                ok: true
+                exit_code: resp.exit_code
+                stdout: resp.stdout
+                stderr: resp.stderr
+                changes: resp.changes
+                cwd: sess.cwd()
+                stdout_truncated: resp.stdout_truncated
+                stderr_truncated: resp.stderr_truncated
+            })
+            should_close: false
+        }
+    }
+    if req.op == "snapshot" {
+        return SessionRpcReply {
+            json: sess.snapshot_json()
+            should_close: false
+        }
+    }
+    if req.op == "reset" {
+        sess.reset()
+        return SessionRpcReply {
+            json: std.json.encode(SessionOkResponse { ok: true, cwd: sess.cwd() })
+            should_close: false
+        }
+    }
+    if req.op == "close" {
+        return SessionRpcReply {
+            json: std.json.encode(SessionCloseResponse { ok: true })
+            should_close: true
+        }
+    }
+    SessionRpcReply {
+        json: std.json.encode(SessionErrorResponse { error: "bloodkit: unknown op '${req.op}'" })
+        should_close: false
+    }
+}
+
+priv fn format_vfs_path(root: str, abs_path: str) -> str {
+    let prefix = if root == "/" { "/" } else { "${root}/" }
+    if abs_path.starts_with(prefix) {
+        return slice_str(abs_path, prefix.len(), abs_path.len())
+    }
+    abs_path.clone()
+}
+
+priv fn bytes_to_change_str(bytes: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => "base64:${encode_base64(bytes)}"
+    }
+}
+
+priv fn diff_file_maps(root: str, before: Map<str, Vec<u8>>, after: Map<str, Vec<u8>>) -> Vec<ChangeEntry> {
+    let keys: Vec<str> = []
+    let seen = Set.new<str>()
+    for k in after.keys_view() {
+        if seen.insert(k.clone()) {
+            keys.push(k.clone())
+        }
+    }
+    for k in before.keys_view() {
+        if seen.insert(k.clone()) {
+            keys.push(k.clone())
+        }
+    }
+    keys.sort()
+    let changes: Vec<ChangeEntry> = []
+    for k in keys {
+        let disp = format_vfs_path(root, k)
+        let now = after.lookup(k)
+        let prev = before.lookup(k)
+        match (prev, now) {
+            (.None, .Some(c)) => {
+                changes.push(ChangeEntry { path: disp, deleted: false, content: bytes_to_change_str(c.view_of()) })
+            }
+            (.Some(old), .Some(c)) => {
+                if !(std.bytes.cmp(old.view_of(), c.view_of()) is Ordering.Equal) {
+                    changes.push(ChangeEntry { path: disp, deleted: false, content: bytes_to_change_str(c.view_of()) })
+                }
+            }
+            (.Some(_), .None) => {
+                changes.push(ChangeEntry { path: disp, deleted: true, content: "" })
+            }
+            (.None, .None) => {}
+        }
+    }
+    changes
+}
+
+priv fn collect_vfs_files(root: str, files: Map<str, Vec<u8>>) -> Vec<FileEntry> {
+    let keys: Vec<str> = []
+    for k in files.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let out: Vec<FileEntry> = []
+    for k in keys {
+        if files.lookup(k) is .Some(raw) {
+            let entry = try {
+                let s = std.text.from_utf8_slice(raw.view_of())?
+                FileEntry {
+                    path: format_vfs_path(root, k)
+                    content: s
+                    encoding: "utf8"
+                }
+            } catch {
+                std.Malformed { .. } => FileEntry {
+                    path: format_vfs_path(root, k)
+                    content: encode_base64(raw.view_of())
+                    encoding: "base64"
+                }
+            }
+            out.push(entry)
+        }
+    }
+    out
+}
+
+priv fn collect_exported_env(st: ShellState) -> Vec<EnvEntry> {
+    let keys: Vec<str> = []
+    for k in st.exported.items_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let out: Vec<EnvEntry> = []
+    for k in keys {
+        if st.vars.lookup(k) is .Some(val) {
+            out.push(EnvEntry { key: k.clone(), value: val })
+        }
+    }
+    out
+}
+
+test "session persists cwd env vars functions arrays and per-call changeset" {
+    let s = Session.new(SessionConfig {
+        cwd: "/work"
+        files: [FileEntry { path: "seed.txt", content: "initial\n" }]
+        env: [EnvEntry { key: "INIT_VAR", value: "hello" }]
+    })
+
+    let r1 = s.exec(ExecRequest {
+        script: "mkdir -p sub && cd sub && export GREET=\"$$INIT_VAR world\" && hi() { echo \"hi $$1\"; } && arr=(a b c) && echo one > a.txt"
+    })
+    assert r1.exit_code == 0
+    assert s.cwd() == "/work/sub"
+    assert r1.changes.len() == 1
+    assert r1.changes[0].path == "sub/a.txt"
+    assert r1.changes[0].content == "one\n"
+    assert !r1.changes[0].deleted
+
+    // Second exec sees cwd, exported var, function, array, and file from first exec;
+    // its per-call changeset only reports changes made in THIS call.
+    let r2 = s.exec(ExecRequest {
+        script: "pwd && echo \"$$GREET\" && hi blood && echo \"$${arr[1]}\" && cat a.txt && echo two > b.txt && rm ../seed.txt"
+    })
+    assert r2.exit_code == 0
+    assert r2.stdout == "/work/sub\nhello world\nhi blood\nb\none\n"
+    assert r2.changes.len() == 2
+    assert r2.changes[0].path == "seed.txt"
+    assert r2.changes[0].deleted
+    assert r2.changes[1].path == "sub/b.txt"
+    assert r2.changes[1].content == "two\n"
+
+    // Snapshot shows all current files, exported env, and cumulative diff from session start.
+    let snap = s.snapshot()
+    assert snap.cwd == "/work/sub"
+    assert snap.files.len() == 2
+    assert snap.cumulative_changes.len() == 3
+
+    // Reset restores initial config cleanly.
+    s.reset()
+    assert s.cwd() == "/work"
+    let r3 = s.exec(ExecRequest { script: "pwd && cat seed.txt && echo \"[$$GREET]\"" })
+    assert r3.exit_code == 0
+    assert r3.stdout == "/work\ninitial\n[]\n"
+    assert r3.changes.is_empty()
+}
+
+test "session rpc protocol roundtrip" {
+    let s = Session.new(SessionConfig {})
+    let r_init = session_rpc_handle(mut s, "{\"op\":\"init\",\"cwd\":\"/work\",\"files\":[{\"path\":\"x.txt\",\"content\":\"hi\\n\"}],\"env\":[{\"key\":\"K\",\"value\":\"V\"}]}")
+    assert !r_init.should_close
+    let ok_init = std.json.decode<SessionOkResponse>(r_init.json)?
+    assert ok_init.ok
+    assert ok_init.cwd == "/work"
+
+    let r_exec = session_rpc_handle(mut s, "{\"op\":\"exec\",\"script\":\"cat x.txt && echo $$K > y.txt\"}")
+    assert !r_exec.should_close
+    let exec_resp = std.json.decode<SessionExecResponse>(r_exec.json)?
+    assert exec_resp.ok
+    assert exec_resp.exit_code == 0
+    assert exec_resp.stdout == "hi\n"
+    assert exec_resp.changes.len() == 1
+    assert exec_resp.changes[0].path == "y.txt"
+
+    let r_snap = session_rpc_handle(mut s, "{\"op\":\"snapshot\"}")
+    let snap_resp = std.json.decode<SessionSnapshotWire>(r_snap.json)?
+    assert snap_resp.ok
+    assert snap_resp.files.len() == 2
+    assert snap_resp.changes.len() == 1
+
+    let r_reset = session_rpc_handle(mut s, "{\"op\":\"reset\"}")
+    let reset_resp = std.json.decode<SessionOkResponse>(r_reset.json)?
+    assert reset_resp.ok
+
+    let r_close = session_rpc_handle(mut s, "{\"op\":\"close\"}")
+    assert r_close.should_close
+}
+
+test "session enforces limits policy virtual_epoch and binary base64 files" {
+    let s = Session.new(SessionConfig {
+        cwd: "/work"
+        files: [
+            FileEntry { path: "locked.txt", content: "keep\n" }
+            FileEntry { path: "bin.dat", content: "iVBORw0KGgo=", encoding: "base64" }
+        ]
+        limits: SandboxLimits { max_output_bytes: 80 }
+        policy: GuardPolicy {
+            read_only_paths: ["/work/locked.txt"]
+            deny_commands: ["rm"]
+            deny_hints: [DenyHint { command: "rm", hint: "use archive instead" }]
+        }
+        virtual_epoch: 1700000000
+    })
+
+    let r1 = s.exec(ExecRequest { script: "date -u +%s" })
+    assert r1.exit_code == 0
+    assert r1.stdout == "1700000000\n"
+    assert !r1.stdout_truncated
+
+    let r2 = s.exec(ExecRequest { script: "seq 1 40" })
+    assert r2.exit_code == 0
+    assert r2.stdout.len() == 80
+    assert r2.stdout_truncated
+
+    let r3 = s.exec(ExecRequest { script: "rm locked.txt" })
+    assert r3.exit_code == 126
+    assert r3.stderr.contains("use archive instead")
+
+    let r4 = s.exec(ExecRequest { script: "echo nope > locked.txt" })
+    assert r4.exit_code != 0
+
+    let snap = s.snapshot()
+    assert snap.files.len() == 2
+    let found_bin = for f in snap.files {
+        if f.path == "bin.dat" {
+            assert f.encoding == "base64"
+            assert f.content == "iVBORw0KGgo="
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_bin
+}
+
+priv fn make_raw_exec_req(script: str, stdin: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8 + script.len() + stdin.len())
+    b.push_u32_le(script.len().to_u32())
+    b.push_u32_le(stdin.len().to_u32())
+    b.push_str(script)
+    b.push_str(stdin)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "session binary wire abi roundtrip stdout stderr truncation changes and errors" {
+    let s = Session.new(SessionConfig {
+        cwd: "/work"
+        files: [
+            FileEntry { path: "seed.txt", content: "old\n" }
+            FileEntry { path: "remove_me.txt", content: "bye\n" }
+        ]
+        limits: SandboxLimits { max_output_bytes: 64 }
+    })
+
+    // 1. Create, modify, delete, stderr, stdin, and cwd change in one binary call
+    let req1 = make_raw_exec_req(
+        "mkdir -p dir && cd dir && cat && echo new > a.txt && echo mod > ../seed.txt && rm ../remove_me.txt && echo err_msg >&2",
+        "hello-stdin\n"
+    )
+    let raw1 = s.exec_raw_binary(req1.view_of())
+    let v1 = raw1.view_of()
+    assert v1.len() >= 24
+
+    let exit_code1 = std.bytes.load_i32_le(v1, 0)
+    let flags1 = std.bytes.load_u32_le(v1, 4)
+    let stdout_len1 = std.bytes.load_u32_le(v1, 8).to_u64()
+    let stderr_len1 = std.bytes.load_u32_le(v1, 12).to_u64()
+    let cwd_len1 = std.bytes.load_u32_le(v1, 16).to_u64()
+    let changes_cnt1 = std.bytes.load_u32_le(v1, 20).to_u64()
+
+    assert exit_code1 == 0
+    assert flags1 == 0u32
+    let p: u64 = 24
+    let out1 = std.text.from_utf8_slice(v1[p..(p + stdout_len1)])?
+    p += stdout_len1
+    let err1 = std.text.from_utf8_slice(v1[p..(p + stderr_len1)])?
+    p += stderr_len1
+    let cwd1 = std.text.from_utf8_slice(v1[p..(p + cwd_len1)])?
+    p += cwd_len1
+
+    assert out1 == "hello-stdin\n"
+    assert err1 == "err_msg\n"
+    assert cwd1 == "/work/dir"
+    assert changes_cnt1 == 3
+
+    // Verify sorted change entries: dir/a.txt (create), remove_me.txt (delete), seed.txt (modify)
+    let c0_plen = std.bytes.load_u32_le(v1, p).to_u64()
+    let c0_del = v1[p + 4]
+    let c0_enc = v1[p + 5]
+    let c0_clen = std.bytes.load_u32_le(v1, p + 6).to_u64()
+    p += 10
+    let c0_path = std.text.from_utf8_slice(v1[p..(p + c0_plen)])?
+    p += c0_plen
+    let c0_body = std.text.from_utf8_slice(v1[p..(p + c0_clen)])?
+    p += c0_clen
+    assert c0_path == "dir/a.txt"
+    assert c0_del == 0u8
+    assert c0_enc == 0u8
+    assert c0_body == "new\n"
+
+    let c1_plen = std.bytes.load_u32_le(v1, p).to_u64()
+    let c1_del = v1[p + 4]
+    let c1_clen = std.bytes.load_u32_le(v1, p + 6).to_u64()
+    p += 10
+    let c1_path = std.text.from_utf8_slice(v1[p..(p + c1_plen)])?
+    p += c1_plen + c1_clen
+    assert c1_path == "remove_me.txt"
+    assert c1_del == 1u8
+    assert c1_clen == 0
+
+    let c2_plen = std.bytes.load_u32_le(v1, p).to_u64()
+    let c2_del = v1[p + 4]
+    let c2_clen = std.bytes.load_u32_le(v1, p + 6).to_u64()
+    p += 10
+    let c2_path = std.text.from_utf8_slice(v1[p..(p + c2_plen)])?
+    p += c2_plen
+    let c2_body = std.text.from_utf8_slice(v1[p..(p + c2_clen)])?
+    p += c2_clen
+    assert c2_path == "seed.txt"
+    assert c2_del == 0u8
+    assert c2_body == "mod\n"
+    assert p == v1.len()
+
+    // 2. Truncation flags via exec_raw_parts
+    let raw2 = s.exec_raw_parts("seq 1 50; seq 1 50 >&2", "")
+    let v2 = raw2.view_of()
+    let flags2 = std.bytes.load_u32_le(v2, 4)
+    let stdout_len2 = std.bytes.load_u32_le(v2, 8).to_u64()
+    let stderr_len2 = std.bytes.load_u32_le(v2, 12).to_u64()
+    assert (flags2 & 1u32) == 1u32
+    assert (flags2 & 2u32) == 2u32
+    assert (flags2 & 4u32) == 0u32
+    assert stdout_len2 == 64
+    assert stderr_len2 == 64
+
+    // 3. Non-zero exit code
+    let raw3 = s.exec_raw_parts("false", "")
+    assert std.bytes.load_i32_le(raw3.view_of(), 0) == 1
+
+    // 4. Malformed binary requests return structured error frames (flags bit 2 set)
+    let trunc_req: Vec<u8> = [1u8, 2u8, 3u8]
+    let err_trunc = s.exec_raw_binary(trunc_req.view_of())
+    assert std.bytes.load_i32_le(err_trunc.view_of(), 0) == 2
+    assert (std.bytes.load_u32_le(err_trunc.view_of(), 4) & 4u32) == 4u32
+
+    let bad_len_req: Vec<u8> = [99u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 'a']
+    let err_len = s.exec_raw_binary(bad_len_req.view_of())
+    assert (std.bytes.load_u32_le(err_len.view_of(), 4) & 4u32) == 4u32
+
+    let bad_utf8_req: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xfeu8]
+    let err_utf8 = s.exec_raw_binary(bad_utf8_req.view_of())
+    assert (std.bytes.load_u32_le(err_utf8.view_of(), 4) & 4u32) == 4u32
+
+    // 5. Pending raw output buffer helpers
+    s.set_pending_raw_output(move raw3)
+    assert s.pending_raw_output_len() >= 24
+    let taken = s.take_pending_raw_output()
+    assert taken.len() >= 24
+    assert s.pending_raw_output_len() == 0
+}
+
+priv fn make_raw_batch_req(entries: Vec<(str, str)>) -> Vec<u8> {
+    let total: u64 = 4
+    for e in entries {
+        total += 8 + e.0.len() + e.1.len()
+    }
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_u32_le(entries.len().to_u32())
+    for e in entries {
+        b.push_u32_le(e.0.len().to_u32())
+        b.push_u32_le(e.1.len().to_u32())
+        b.push_str(e.0)
+        b.push_str(e.1)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "session binary batch wire abi multi-command persistence changes empty and errors" {
+    let s = Session.new(SessionConfig {
+        cwd: "/work"
+        files: [FileEntry { path: "seed.txt", content: "initial\n" }]
+        limits: SandboxLimits { max_output_bytes: 64 }
+    })
+
+    // 1. Empty batch (count = 0) returns 4-byte [0u32 LE]
+    let empty_req = make_raw_batch_req([])
+    let empty_raw = s.exec_batch_raw_binary(empty_req.view_of())
+    assert empty_raw.len() == 4
+    assert std.bytes.load_u32_le(empty_raw.view_of(), 0) == 0u32
+
+    // 2. Multi-command batch with persistent cwd/env/files, stdin, per-command ChangeSets, stderr, and truncation
+    let batch_req = make_raw_batch_req([
+        ("mkdir -p batch && cd batch && export BVAR=42 && echo first > a.txt", ""),
+        ("pwd && echo \"$$BVAR\" && cat && echo second > b.txt && rm ../seed.txt", "batch-in\n"),
+        ("echo err_line >&2 && false", ""),
+        ("seq 1 50", ""),
+    ])
+    let raw = s.exec_batch_raw_binary(batch_req.view_of())
+    let v = raw.view_of()
+    assert v.len() >= 4
+    assert std.bytes.load_u32_le(v, 0) == 4u32
+
+    let p: u64 = 4
+
+    // Frame 0: mkdir, cd, export, create a.txt
+    assert std.bytes.load_i32_le(v, p) == 0
+    assert std.bytes.load_u32_le(v, p + 4) == 0u32
+    let f0_out_len = std.bytes.load_u32_le(v, p + 8).to_u64()
+    let f0_err_len = std.bytes.load_u32_le(v, p + 12).to_u64()
+    let f0_cwd_len = std.bytes.load_u32_le(v, p + 16).to_u64()
+    let f0_chg_cnt = std.bytes.load_u32_le(v, p + 20).to_u64()
+    p += 24
+    assert f0_out_len == 0
+    assert f0_err_len == 0
+    let f0_cwd = std.text.from_utf8_slice(v[p..(p + f0_cwd_len)])?
+    p += f0_cwd_len
+    assert f0_cwd == "/work/batch"
+    assert f0_chg_cnt == 1
+    let f0_c0_plen = std.bytes.load_u32_le(v, p).to_u64()
+    let f0_c0_del = v[p + 4]
+    let f0_c0_clen = std.bytes.load_u32_le(v, p + 6).to_u64()
+    p += 10
+    let f0_c0_path = std.text.from_utf8_slice(v[p..(p + f0_c0_plen)])?
+    p += f0_c0_plen
+    let f0_c0_body = std.text.from_utf8_slice(v[p..(p + f0_c0_clen)])?
+    p += f0_c0_clen
+    assert f0_c0_del == 0u8
+    assert f0_c0_path == "batch/a.txt"
+    assert f0_c0_body == "first\n"
+
+    // Frame 1: persisted cwd + BVAR + stdin + per-command changes (b.txt created, seed.txt deleted)
+    assert std.bytes.load_i32_le(v, p) == 0
+    assert std.bytes.load_u32_le(v, p + 4) == 0u32
+    let f1_out_len = std.bytes.load_u32_le(v, p + 8).to_u64()
+    let f1_err_len = std.bytes.load_u32_le(v, p + 12).to_u64()
+    let f1_cwd_len = std.bytes.load_u32_le(v, p + 16).to_u64()
+    let f1_chg_cnt = std.bytes.load_u32_le(v, p + 20).to_u64()
+    p += 24
+    let f1_out = std.text.from_utf8_slice(v[p..(p + f1_out_len)])?
+    p += f1_out_len
+    assert f1_out == "/work/batch\n42\nbatch-in\n"
+    assert f1_err_len == 0
+    let f1_cwd = std.text.from_utf8_slice(v[p..(p + f1_cwd_len)])?
+    p += f1_cwd_len
+    assert f1_cwd == "/work/batch"
+    assert f1_chg_cnt == 2
+
+    let f1_c0_plen = std.bytes.load_u32_le(v, p).to_u64()
+    let f1_c0_del = v[p + 4]
+    let f1_c0_clen = std.bytes.load_u32_le(v, p + 6).to_u64()
+    p += 10
+    let f1_c0_path = std.text.from_utf8_slice(v[p..(p + f1_c0_plen)])?
+    p += f1_c0_plen
+    let f1_c0_body = std.text.from_utf8_slice(v[p..(p + f1_c0_clen)])?
+    p += f1_c0_clen
+    assert f1_c0_path == "batch/b.txt"
+    assert f1_c0_del == 0u8
+    assert f1_c0_body == "second\n"
+
+    let f1_c1_plen = std.bytes.load_u32_le(v, p).to_u64()
+    let f1_c1_del = v[p + 4]
+    let f1_c1_clen = std.bytes.load_u32_le(v, p + 6).to_u64()
+    p += 10
+    let f1_c1_path = std.text.from_utf8_slice(v[p..(p + f1_c1_plen)])?
+    p += f1_c1_plen + f1_c1_clen
+    assert f1_c1_path == "seed.txt"
+    assert f1_c1_del == 1u8
+    assert f1_c1_clen == 0
+
+    // Frame 2: non-zero exit code + stderr + 0 changes
+    assert std.bytes.load_i32_le(v, p) == 1
+    assert std.bytes.load_u32_le(v, p + 4) == 0u32
+    let f2_out_len = std.bytes.load_u32_le(v, p + 8).to_u64()
+    let f2_err_len = std.bytes.load_u32_le(v, p + 12).to_u64()
+    let f2_cwd_len = std.bytes.load_u32_le(v, p + 16).to_u64()
+    let f2_chg_cnt = std.bytes.load_u32_le(v, p + 20).to_u64()
+    p += 24 + f2_out_len
+    let f2_err = std.text.from_utf8_slice(v[p..(p + f2_err_len)])?
+    p += f2_err_len + f2_cwd_len
+    assert f2_out_len == 0
+    assert f2_err == "err_line\n"
+    assert f2_chg_cnt == 0
+
+    // Frame 3: truncated stdout flag
+    assert std.bytes.load_i32_le(v, p) == 0
+    let f3_flags = std.bytes.load_u32_le(v, p + 4)
+    let f3_out_len = std.bytes.load_u32_le(v, p + 8).to_u64()
+    let f3_err_len = std.bytes.load_u32_le(v, p + 12).to_u64()
+    let f3_cwd_len = std.bytes.load_u32_le(v, p + 16).to_u64()
+    let f3_chg_cnt = std.bytes.load_u32_le(v, p + 20).to_u64()
+    p += 24 + f3_out_len + f3_err_len + f3_cwd_len
+    assert (f3_flags & 1u32) == 1u32
+    assert (f3_flags & 4u32) == 0u32
+    assert f3_out_len == 64
+    assert f3_chg_cnt == 0
+    assert p == v.len()
+
+    // 3. Malformed batch requests return [1u32 LE] + error frame (exit_code=2, flags=4)
+    let trunc_hdr: Vec<u8> = [1u8, 2u8]
+    let e_hdr = s.exec_batch_raw_binary(trunc_hdr.view_of())
+    assert std.bytes.load_u32_le(e_hdr.view_of(), 0) == 1u32
+    assert std.bytes.load_i32_le(e_hdr.view_of(), 4) == 2
+    assert (std.bytes.load_u32_le(e_hdr.view_of(), 8) & 4u32) == 4u32
+
+    let trailing_empty: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 99u8]
+    let e_trail = s.exec_batch_raw_binary(trailing_empty.view_of())
+    assert std.bytes.load_u32_le(e_trail.view_of(), 0) == 1u32
+    assert (std.bytes.load_u32_le(e_trail.view_of(), 8) & 4u32) == 4u32
+
+    let huge_cnt: Vec<u8> = [0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8, 0u8, 0u8, 0u8, 0u8]
+    let e_huge = s.exec_batch_raw_binary(huge_cnt.view_of())
+    assert std.bytes.load_u32_le(e_huge.view_of(), 0) == 1u32
+    assert (std.bytes.load_u32_le(e_huge.view_of(), 8) & 4u32) == 4u32
+
+    let bad_entry_len: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 50u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 'a']
+    let e_elen = s.exec_batch_raw_binary(bad_entry_len.view_of())
+    assert std.bytes.load_u32_le(e_elen.view_of(), 0) == 1u32
+    assert (std.bytes.load_u32_le(e_elen.view_of(), 8) & 4u32) == 4u32
+
+    // Invalid UTF-8 in 2nd command must reject upfront before running 1st command
+    let bad_utf8_batch = std.bytes.Bytes.new()
+    bad_utf8_batch.push_u32_le(2u32)
+    let first_cmd = "echo should_not_run > nope.txt"
+    bad_utf8_batch.push_u32_le(first_cmd.len().to_u32())
+    bad_utf8_batch.push_u32_le(0u32)
+    bad_utf8_batch.push_str(first_cmd)
+    bad_utf8_batch.push_u32_le(2u32)
+    bad_utf8_batch.push_u32_le(0u32)
+    bad_utf8_batch.push_byte(0xFFu8)
+    bad_utf8_batch.push_byte(0xFEu8)
+    let e_utf8 = s.exec_batch_raw_binary(bad_utf8_batch.view_of())
+    assert std.bytes.load_u32_le(e_utf8.view_of(), 0) == 1u32
+    assert (std.bytes.load_u32_le(e_utf8.view_of(), 8) & 4u32) == 4u32
+
+    // Confirm 1st command did not mutate VFS
+    let verify_no_nope = s.exec(ExecRequest { script: "test ! -e nope.txt" })
+    assert verify_no_nope.exit_code == 0
+}

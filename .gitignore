@@ -1,0 +1,6 @@
+/bloodhut
+/bloodhut-quick
+/vm/out/
+/huts/
+*.log
+.DS_Store

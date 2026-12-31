@@ -1,0 +1,1344 @@
+namespace bloodkit
+
+pub const MAX_SYMLINK_HOPS: u64 = 40
+
+pub struct Vfs {
+    files: Map<str, Vec<u8>>
+    dirs: Set<str>
+    symlinks: Map<str, str>
+    initial: Map<str, Vec<u8>>
+    root: str
+    dir_children: Map<str, Set<str>> = Map.new<str, Set<str>>()
+    journal_active: bool = false
+    journal_before: Map<str, Option<Vec<u8>>> = Map.new<str, Option<Vec<u8>>>()
+    journal_touched: Vec<str> = []
+    max_vfs_bytes: u64 = 0
+    max_file_size: u64 = 0
+    max_file_count: u64 = 0
+    read_only_paths: Vec<str> = []
+    read_only_prefixes: Vec<str> = []
+    omitted_paths: Set<str> = Set.new<str>()
+    refused_paths: Set<str> = Set.new<str>()
+    total_bytes: u64 = 0
+    last_guard_error: Option<VfsGuardError> = .None
+}
+
+@derive(Copy)
+pub struct RemoveOptions {
+    pub recursive: bool = false
+    pub force: bool = false
+}
+
+pub enum VfsError {
+    NotFound { path: str }
+    IsDir { path: str }
+    NotDir { path: str }
+    AlreadyExists { path: str }
+    NotEmpty { path: str }
+}
+
+pub enum VfsGuardError {
+    ReadOnly { path: str }
+    LimitExceeded { reason: str }
+    TooManyLinks { path: str }
+}
+
+pub fn VfsGuardError.message(e: VfsGuardError) -> str {
+    match e {
+        VfsGuardError.ReadOnly { path } => "$path: Read-only file system"
+        VfsGuardError.LimitExceeded { reason } => reason.clone()
+        VfsGuardError.TooManyLinks { path } => "$path: Too many levels of symbolic links"
+    }
+}
+
+@derive(std.Json)
+pub struct BinaryChangeEntry {
+    path: str
+    deleted: bool = false
+    content: str = ""
+    encoding: str = "utf8"
+}
+
+pub fn encode_base64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+pub fn decode_base64(s: str) -> Vec<u8> {
+    let cleaned = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\n' || c == '\r' || c == ' ' || c == '\t' {
+            continue
+        }
+        cleaned.push_byte(c)
+    }
+    try {
+        std.enc.base64_decode_vec(cleaned.view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => []
+    }
+}
+
+pub fn encode_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+pub fn decode_hex(s: str) -> Vec<u8> {
+    let cleaned = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\n' || c == '\r' || c == ' ' || c == '\t' {
+            continue
+        }
+        cleaned.push_byte(c)
+    }
+    let text = cleaned.to_str() ?? ""
+    try {
+        std.enc.hex_decode_vec(text)?
+    } catch {
+        std.Malformed { .. } => []
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.cmp(a, b) is Ordering.Equal
+}
+
+priv fn bytes_to_utf8_opt(bytes: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn bytes_to_str_safe(bytes: [u8]) -> str {
+    match bytes_to_utf8_opt(bytes) {
+        .Some(s) => s
+        .None => std.text.from_utf8_lossy(bytes)
+    }
+}
+
+priv fn dir_children_insert(mut dir_children: Map<str, Set<str>>, parent: str, name: str) -> () {
+    if name.is_empty() || name == "/" {
+        return
+    }
+    let updated = dir_children.modify(parent, { mut children =>
+        let _ = children.insert(name.clone())
+    })
+    if !updated {
+        let children = Set.new<str>()
+        let _ = children.insert(name.clone())
+        dir_children.insert(parent.clone(), children)
+    }
+}
+
+priv fn split_parent_child(abs_path: str) -> Option<(str, str)> {
+    let n = abs_path.len()
+    if n <= 1 || abs_path == "/" {
+        return .None
+    }
+    let end = n
+    while end > 1 && abs_path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end <= 1 {
+        return .None
+    }
+    let idx = end - 1
+    while idx > 0 && abs_path.byte(idx) != '/' {
+        idx -= 1
+    }
+    if abs_path.byte(idx) != '/' {
+        return .None
+    }
+    let parent = if idx == 0 { "/" } else { slice_str(abs_path, 0, idx) }
+    let name = slice_str(abs_path, idx + 1, end)
+    if name.is_empty() {
+        return .None
+    }
+    .Some((parent, name))
+}
+
+priv fn Vfs.index_add_child_pair(mut v: Vfs, parent: str, name: str) -> () {
+    dir_children_insert(mut v.dir_children, parent, name)
+}
+
+priv fn Vfs.index_add_child(mut v: Vfs, abs_path: str) -> () {
+    if split_parent_child(abs_path) is .Some((parent, name)) {
+        dir_children_insert(mut v.dir_children, parent, name)
+    }
+}
+
+priv fn Vfs.index_remove_child(mut v: Vfs, abs_path: str) -> () {
+    if v.files.contains(abs_path) || v.dirs.contains(abs_path) || v.symlinks.contains(abs_path) {
+        return
+    }
+    if split_parent_child(abs_path) is .Some((parent, name)) {
+        let _ = v.dir_children.modify(parent, { mut children =>
+            let _ = children.remove(name)
+        })
+    }
+}
+
+priv fn Vfs.journal_record(mut v: Vfs, abs_path: str) -> () {
+    if !v.journal_active {
+        return
+    }
+    if v.journal_before.contains(abs_path) {
+        return
+    }
+    let prev = v.files.lookup(abs_path)
+    v.journal_before.insert(abs_path.clone(), prev)
+    v.journal_touched.push(abs_path.clone())
+}
+
+pub fn Vfs.begin_journal(mut v: Vfs) -> () {
+    v.journal_active = true
+    if !v.journal_touched.is_empty() {
+        v.journal_before.clear()
+        v.journal_touched.clear()
+    }
+}
+
+pub fn Vfs.has_journal_changes(v: Vfs) -> bool {
+    !v.journal_touched.is_empty()
+}
+
+priv fn format_journal_path(root: str, abs_path: str) -> str {
+    let prefix = if root == "/" { "/" } else { "${root}/" }
+    if abs_path.starts_with(prefix) {
+        return slice_str(abs_path, prefix.len(), abs_path.len())
+    }
+    abs_path.clone()
+}
+
+pub fn Vfs.finish_journal_changes(mut v: Vfs) -> Vec<ChangeEntry> {
+    v.journal_active = false
+    if v.journal_touched.is_empty() {
+        return []
+    }
+    let changes: Vec<ChangeEntry> = []
+    for k in v.journal_touched {
+        let .Some(before_opt) = v.journal_before.get_view(k) else {
+            continue
+        }
+        let now_opt = v.files.get_view(k)
+        let disp = format_journal_path(v.root, k)
+        match (before_opt, now_opt) {
+            (.None, .Some(c)) => {
+                let text = match bytes_to_utf8_opt(c.view_of()) {
+                    .Some(s) => s
+                    .None => "base64:${encode_base64(c.view_of())}"
+                }
+                changes.push(ChangeEntry { path: disp, deleted: false, content: text })
+            }
+            (.Some(old), .Some(c)) => {
+                if !bytes_eq(old.view_of(), c.view_of()) {
+                    let text = match bytes_to_utf8_opt(c.view_of()) {
+                        .Some(s) => s
+                        .None => "base64:${encode_base64(c.view_of())}"
+                    }
+                    changes.push(ChangeEntry { path: disp, deleted: false, content: text })
+                }
+            }
+            (.Some(_), .None) => {
+                changes.push(ChangeEntry { path: disp, deleted: true, content: "" })
+            }
+            (.None, .None) => {}
+        }
+    }
+    v.journal_before.clear()
+    v.journal_touched.clear()
+    changes.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    changes
+}
+
+pub fn Vfs.finish_journal_binary_changes(mut v: Vfs) -> Vec<BinaryChangeEntry> {
+    v.journal_active = false
+    if v.journal_touched.is_empty() {
+        return []
+    }
+    let changes: Vec<BinaryChangeEntry> = []
+    for k in v.journal_touched {
+        let .Some(before_opt) = v.journal_before.get_view(k) else {
+            continue
+        }
+        let now_opt = v.files.get_view(k)
+        let disp = format_journal_path(v.root, k)
+        match (before_opt, now_opt) {
+            (.None, .Some(c)) => {
+                match bytes_to_utf8_opt(c.view_of()) {
+                    .Some(s) => changes.push(BinaryChangeEntry { path: disp, deleted: false, content: s, encoding: "utf8" })
+                    .None => changes.push(BinaryChangeEntry { path: disp, deleted: false, content: encode_base64(c.view_of()), encoding: "base64" })
+                }
+            }
+            (.Some(old), .Some(c)) => {
+                if !bytes_eq(old.view_of(), c.view_of()) {
+                    match bytes_to_utf8_opt(c.view_of()) {
+                        .Some(s) => changes.push(BinaryChangeEntry { path: disp, deleted: false, content: s, encoding: "utf8" })
+                        .None => changes.push(BinaryChangeEntry { path: disp, deleted: false, content: encode_base64(c.view_of()), encoding: "base64" })
+                    }
+                }
+            }
+            (.Some(_), .None) => {
+                changes.push(BinaryChangeEntry { path: disp, deleted: true, content: "", encoding: "utf8" })
+            }
+            (.None, .None) => {}
+        }
+    }
+    v.journal_before.clear()
+    v.journal_touched.clear()
+    changes.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    changes
+}
+
+pub fn Vfs.new(root: str) -> Vfs {
+    let norm_root = normalize_path("/", root)
+    let dirs = Set.new<str>()
+    let dir_children = Map.new<str, Set<str>>()
+    let _ = dirs.insert("/")
+    let _ = dirs.insert("/tmp")
+    dir_children_insert(mut dir_children, "/", "tmp")
+    let parts = split_segments(norm_root)
+    let cur = ""
+    for seg in parts {
+        let parent = if cur.is_empty() { "/" } else { cur.clone() }
+        cur.push("/")
+        cur.push(seg)
+        let _ = dirs.insert(cur.clone())
+        dir_children_insert(mut dir_children, parent, seg)
+    }
+    Vfs {
+        files: Map.new<str, Vec<u8>>()
+        dirs
+        symlinks: Map.new<str, str>()
+        initial: Map.new<str, Vec<u8>>()
+        root: norm_root
+        dir_children
+    }
+}
+
+pub fn Vfs.set_limits(mut v: Vfs, max_vfs_bytes: u64, max_file_size: u64, max_file_count: u64) -> () {
+    v.max_vfs_bytes = max_vfs_bytes
+    v.max_file_size = max_file_size
+    v.max_file_count = max_file_count
+}
+
+pub fn Vfs.set_read_only(mut v: Vfs, paths: Vec<str>, prefixes: Vec<str>) -> () {
+    let ro_paths: Vec<str> = []
+    for p in paths {
+        if !p.is_empty() {
+            ro_paths.push(normalize_path("/", p))
+        }
+    }
+    let ro_prefixes: Vec<str> = []
+    for pref in prefixes {
+        if !pref.is_empty() {
+            ro_prefixes.push(normalize_path("/", pref))
+        }
+    }
+    v.read_only_paths = ro_paths
+    v.read_only_prefixes = ro_prefixes
+}
+
+pub fn Vfs.is_read_only(v: Vfs, abs_path: str) -> bool {
+    if v.read_only_paths.is_empty() && v.read_only_prefixes.is_empty() {
+        return false
+    }
+    let norm = normalize_path("/", abs_path)
+    for p in v.read_only_paths {
+        if norm == p {
+            return true
+        }
+    }
+    for pref in v.read_only_prefixes {
+        if pref == "/" {
+            return true
+        }
+        if norm == pref || norm.starts_with("${pref}/") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Vfs.set_omitted(mut v: Vfs, paths: Vec<str>) -> () {
+    let om = Set.new<str>()
+    for p in paths {
+        if !p.is_empty() {
+            om.insert(normalize_path("/", p))
+        }
+    }
+    v.omitted_paths = om
+}
+
+pub fn Vfs.is_omitted(v: Vfs, abs_path: str) -> bool {
+    if v.omitted_paths.is_empty() {
+        return false
+    }
+    let norm = normalize_path("/", abs_path)
+    v.omitted_paths.contains(norm)
+}
+
+pub fn Vfs.record_refused(mut v: Vfs, abs_path: str) -> () {
+    let norm = normalize_path("/", abs_path)
+    let _ = v.refused_paths.insert(norm)
+}
+
+pub fn Vfs.record_read_only_tree(mut v: Vfs, abs_path: str) -> () {
+    let norm = normalize_path("/", abs_path)
+    if v.is_read_only(norm) || v.is_omitted(norm) {
+        v.record_refused(norm)
+        return
+    }
+    let prefix = if norm == "/" { "/" } else { "${norm}/" }
+    for k in v.files.keys_view() {
+        if k.starts_with(prefix) && v.is_read_only(k) {
+            v.record_refused(k)
+        }
+    }
+    for om in v.omitted_paths.items_view() {
+        if om.starts_with(prefix) {
+            v.record_refused(om)
+        }
+    }
+}
+
+pub fn Vfs.tree_has_read_only(v: Vfs, abs_path: str) -> bool {
+    let norm = normalize_path("/", abs_path)
+    if v.is_read_only(norm) {
+        return true
+    }
+    let prefix = if norm == "/" { "/" } else { "${norm}/" }
+    for p in v.read_only_paths {
+        if p.starts_with(prefix) {
+            return true
+        }
+    }
+    for pref in v.read_only_prefixes {
+        if pref == "/" || pref.starts_with(prefix) || prefix.starts_with("${pref}/") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Vfs.take_guard_error(mut v: Vfs) -> Option<VfsGuardError> {
+    let out = v.last_guard_error.clone()
+    v.last_guard_error = .None
+    out
+}
+
+priv fn vfs_check_write_guard(v: Vfs, target_abs: str, new_len: u64) -> Result<(), VfsGuardError> {
+    if v.is_read_only(target_abs) {
+        return .Err(VfsGuardError.ReadOnly { path: target_abs.clone() })
+    }
+    if v.max_file_size > 0 && new_len > v.max_file_size {
+        return .Err(VfsGuardError.LimitExceeded {
+            reason: "file size limit exceeded ($new_len > ${v.max_file_size} bytes)"
+        })
+    }
+    let old_len: u64 = match v.files.get_view(target_abs) {
+        .Some(existing) => existing.len()
+        .None => 0
+    }
+    let is_new = !v.files.contains(target_abs)
+    if is_new && v.max_file_count > 0 && v.files.len() >= v.max_file_count {
+        return .Err(VfsGuardError.LimitExceeded {
+            reason: "file count limit exceeded (max ${v.max_file_count})"
+        })
+    }
+    let base_total = if v.total_bytes >= old_len { v.total_bytes - old_len } else { 0 }
+    let next_total = base_total + new_len
+    if v.max_vfs_bytes > 0 && next_total > v.max_vfs_bytes {
+        return .Err(VfsGuardError.LimitExceeded {
+            reason: "VFS storage limit exceeded ($next_total > ${v.max_vfs_bytes} bytes)"
+        })
+    }
+    .Ok(())
+}
+
+priv fn vfs_update_file_bytes(mut v: Vfs, abs_path: str, data: Vec<u8>) -> () {
+    v.journal_record(abs_path)
+    let is_new = !v.files.contains(abs_path)
+    let old_len: u64 = match v.files.get_view(abs_path) {
+        .Some(existing) => existing.len()
+        .None => 0
+    }
+    let new_len = data.len()
+    let base_total = if v.total_bytes >= old_len { v.total_bytes - old_len } else { 0 }
+    v.total_bytes = base_total + new_len
+    v.files.insert(abs_path.clone(), data.clone())
+    if is_new {
+        v.index_add_child(abs_path)
+    }
+}
+
+pub fn Vfs.seed_file_bytes(mut v: Vfs, path: str, data: Vec<u8>) -> () {
+    let full = normalize_path(v.root, path)
+    v.ensure_parent_dirs(full)
+    let _ = v.symlinks.remove(full)
+    vfs_update_file_bytes(mut v, full, data)
+    v.initial.insert(full, data.clone())
+}
+
+pub fn Vfs.seed_file(mut v: Vfs, rel_or_abs: str, content: str) -> () {
+    v.seed_file_bytes(rel_or_abs, std.bytes.of_str(content))
+}
+
+pub fn Vfs.seed_file_encoded(mut v: Vfs, path: str, content: str, encoding: str) -> () {
+    if encoding == "base64" {
+        v.seed_file_bytes(path, decode_base64(content))
+    } else if encoding == "hex" {
+        v.seed_file_bytes(path, decode_hex(content))
+    } else {
+        v.seed_file_bytes(path, std.bytes.of_str(content))
+    }
+}
+
+pub fn Vfs.ensure_parent_dirs(mut v: Vfs, abs_path: str) -> () {
+    let parts = split_segments(abs_path)
+    if parts.len() <= 1 {
+        return
+    }
+    let cur = ""
+    for i in 0..(parts.len() - 1) {
+        let parent = if cur.is_empty() { "/" } else { cur.clone() }
+        cur.push("/")
+        cur.push(parts[i])
+        if v.dirs.insert(cur.clone()) {
+            v.index_add_child_pair(parent, parts[i])
+        }
+    }
+}
+
+pub fn Vfs.resolve(_v: Vfs, cwd: str, path: str) -> str {
+    normalize_path(cwd, path)
+}
+
+pub fn Vfs.resolve_raw(_v: Vfs, cwd: str, path: str) -> str {
+    if path.starts_with("/") {
+        path.clone()
+    } else if cwd == "/" {
+        "/${path}"
+    } else {
+        "${cwd}/${path}"
+    }
+}
+
+priv fn join_abs_stack(stack: Vec<str>) -> str {
+    if stack.is_empty() {
+        return "/"
+    }
+    let out = ""
+    for seg in stack {
+        out.push("/")
+        out.push(seg)
+    }
+    out
+}
+
+priv fn vfs_resolve_symlinks_impl(v: Vfs, abs_path: str, follow_last: bool) -> str fails { VfsGuardError } {
+    if v.symlinks.is_empty() {
+        return normalize_path("/", abs_path)
+    }
+    // Queue of remaining segments stored in reverse order (pop from end = O(1))
+    let raw = split_segments(abs_path)
+    let pending: Vec<str> = []
+    let ri = raw.len()
+    while ri > 0 {
+        ri -= 1
+        pending.push(raw[ri].clone())
+    }
+    let current: Vec<str> = []
+    let hops: u64 = 0
+    while !pending.is_empty() {
+        let seg = pending.pop() catch { NotFound {} => break }
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !current.is_empty() {
+                current.truncate(current.len() - 1)
+            }
+            continue
+        }
+        let is_last = pending.is_empty()
+        current.push(seg)
+        if !follow_last && is_last {
+            break
+        }
+        let cand = join_abs_stack(current)
+        if v.symlinks.lookup(cand) is .Some(target) {
+            hops += 1
+            if hops > MAX_SYMLINK_HOPS {
+                fail VfsGuardError.TooManyLinks { path: abs_path.clone() }
+            }
+            // Remove the symlink segment so current is the link's parent directory
+            current.truncate(current.len() - 1)
+            if target.starts_with("/") {
+                current.clear()
+            }
+            let tsegs = split_segments(target)
+            let ti = tsegs.len()
+            while ti > 0 {
+                ti -= 1
+                pending.push(tsegs[ti].clone())
+            }
+        }
+    }
+    join_abs_stack(current)
+}
+
+pub fn Vfs.resolve_symlinks(v: Vfs, abs_path: str) -> str fails { VfsGuardError } {
+    vfs_resolve_symlinks_impl(v, abs_path, true)?
+}
+
+pub fn Vfs.resolve_parent_symlinks(v: Vfs, abs_path: str) -> str fails { VfsGuardError } {
+    vfs_resolve_symlinks_impl(v, abs_path, false)?
+}
+
+priv fn vfs_resolve_nofollow_opt(v: Vfs, abs_path: str) -> Option<str> {
+    try {
+        .Some(v.resolve_parent_symlinks(abs_path)?)
+    } catch {
+        VfsGuardError.ReadOnly { .. } | VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => .None
+    }
+}
+
+priv fn vfs_resolve_follow_opt(v: Vfs, abs_path: str) -> Option<str> {
+    try {
+        .Some(v.resolve_symlinks(abs_path)?)
+    } catch {
+        VfsGuardError.ReadOnly { .. } | VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => .None
+    }
+}
+
+pub fn Vfs.is_symlink(v: Vfs, abs_path: str) -> bool {
+    if v.symlinks.is_empty() {
+        return false
+    }
+    let .Some(real_link) = vfs_resolve_nofollow_opt(v, abs_path) else {
+        return false
+    }
+    v.symlinks.contains(real_link)
+}
+
+pub fn Vfs.read_link(v: Vfs, abs_path: str) -> str fails { VfsError } {
+    let .Some(real_link) = vfs_resolve_nofollow_opt(v, abs_path) else {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    let .Some(target) = v.symlinks.lookup(real_link) else {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    target
+}
+
+pub fn Vfs.make_symlink(mut v: Vfs, target: str, link_path: str) -> () fails { VfsError, VfsGuardError } {
+    let real_link = v.resolve_parent_symlinks(link_path)?
+    if v.is_read_only(real_link) {
+        v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_link.clone() })
+        fail VfsGuardError.ReadOnly { path: real_link }
+    }
+    if v.files.contains(real_link) || v.dirs.contains(real_link) || v.symlinks.contains(real_link) {
+        fail VfsError.AlreadyExists { path: link_path.clone() }
+    }
+    let parent = parent_path(real_link)
+    if !v.dirs.contains(parent) {
+        fail VfsError.NotFound { path: link_path.clone() }
+    }
+    if v.max_file_count > 0 && (v.files.len() + v.symlinks.len()) >= v.max_file_count {
+        let ge = VfsGuardError.LimitExceeded {
+            reason: "file count limit exceeded (max ${v.max_file_count})"
+        }
+        v.last_guard_error = .Some(ge.clone())
+        fail ge
+    }
+    v.symlinks.insert(real_link.clone(), target.clone())
+    v.index_add_child(real_link)
+}
+
+pub fn Vfs.exists(v: Vfs, abs_path: str) -> bool {
+    let .Some(resolved) = vfs_resolve_follow_opt(v, abs_path) else {
+        return false
+    }
+    v.files.contains(resolved) || v.dirs.contains(resolved) || v.omitted_paths.contains(resolved)
+}
+
+pub fn Vfs.exists_or_symlink(v: Vfs, abs_path: str) -> bool {
+    v.is_symlink(abs_path) || v.exists(abs_path)
+}
+
+pub fn Vfs.is_file(v: Vfs, abs_path: str) -> bool {
+    let .Some(resolved) = vfs_resolve_follow_opt(v, abs_path) else {
+        return false
+    }
+    v.files.contains(resolved) || v.omitted_paths.contains(resolved)
+}
+
+pub fn Vfs.is_dir(v: Vfs, abs_path: str) -> bool {
+    let .Some(resolved) = vfs_resolve_follow_opt(v, abs_path) else {
+        return false
+    }
+    v.dirs.contains(resolved)
+}
+
+pub fn Vfs.file_size(v: Vfs, abs_path: str) -> Option<u64> {
+    let .Some(resolved) = vfs_resolve_follow_opt(v, abs_path) else {
+        return .None
+    }
+    match v.files.get_view(resolved) {
+        .Some(content) => .Some(content.len())
+        .None => .None
+    }
+}
+
+pub fn Vfs.read_bytes_view(v: Vfs, abs_path: str) -> Option<view Vec<u8>> {
+    let .Some(resolved) = vfs_resolve_follow_opt(v, abs_path) else {
+        return .None
+    }
+    if v.dirs.contains(resolved) {
+        return .None
+    }
+    v.files.get_view(resolved)
+}
+
+pub fn Vfs.file_count(v: Vfs) -> u64 {
+    v.files.len()
+}
+
+pub fn Vfs.read_file_bytes_checked(v: Vfs, abs_path: str) -> Vec<u8> fails { VfsError, VfsGuardError } {
+    let resolved = v.resolve_symlinks(abs_path)?
+    if v.dirs.contains(resolved) {
+        fail VfsError.IsDir { path: abs_path.clone() }
+    }
+    let .Some(content) = v.files.lookup(resolved) else {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    content
+}
+
+pub fn Vfs.read_file_bytes(v: Vfs, abs_path: str) -> Vec<u8> fails { VfsError } {
+    let resolved = try {
+        v.resolve_symlinks(abs_path)?
+    } catch {
+        VfsGuardError.ReadOnly { .. } | VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => {
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+    }
+    if v.dirs.contains(resolved) {
+        fail VfsError.IsDir { path: abs_path.clone() }
+    }
+    let .Some(content) = v.files.lookup(resolved) else {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    content
+}
+
+pub fn Vfs.read_file(v: Vfs, abs_path: str) -> str fails { VfsError } {
+    let raw = v.read_file_bytes(abs_path)?
+    bytes_to_str_safe(raw.view_of())
+}
+
+pub fn Vfs.write_file_bytes_checked(mut v: Vfs, abs_path: str, data: Vec<u8>) -> () fails { VfsError, VfsGuardError } {
+    let resolved = v.resolve_symlinks(abs_path)?
+    if v.dirs.contains(resolved) {
+        fail VfsError.IsDir { path: abs_path.clone() }
+    }
+    let parent = parent_path(resolved)
+    if !v.dirs.contains(parent) {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    if vfs_check_write_guard(v, resolved, data.len()) is .Err(ge) {
+        if ge is VfsGuardError.ReadOnly { path } {
+            v.record_refused(path)
+        }
+        v.last_guard_error = .Some(ge.clone())
+        fail ge
+    }
+    vfs_update_file_bytes(mut v, resolved, data)
+}
+
+pub fn Vfs.write_file_bytes(mut v: Vfs, abs_path: str, data: Vec<u8>) -> () fails { VfsError } {
+    let resolved = try {
+        v.resolve_symlinks(abs_path)?
+    } catch {
+        VfsGuardError.ReadOnly { path } => {
+            v.record_refused(path)
+            v.last_guard_error = .Some(VfsGuardError.ReadOnly { path })
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+        VfsGuardError.LimitExceeded { reason } => {
+            v.last_guard_error = .Some(VfsGuardError.LimitExceeded { reason })
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+        VfsGuardError.TooManyLinks { path } => {
+            v.last_guard_error = .Some(VfsGuardError.TooManyLinks { path })
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+    }
+    if v.dirs.contains(resolved) {
+        fail VfsError.IsDir { path: abs_path.clone() }
+    }
+    let parent = parent_path(resolved)
+    if !v.dirs.contains(parent) {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    if vfs_check_write_guard(v, resolved, data.len()) is .Err(ge) {
+        if ge is VfsGuardError.ReadOnly { path } {
+            v.record_refused(path)
+        }
+        v.last_guard_error = .Some(ge)
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    vfs_update_file_bytes(mut v, resolved, data)
+}
+
+pub fn Vfs.write_file(mut v: Vfs, abs_path: str, content: str) -> () fails { VfsError } {
+    v.write_file_bytes(abs_path, std.bytes.of_str(content))?
+}
+
+pub fn Vfs.append_file_bytes_checked(mut v: Vfs, abs_path: str, data: Vec<u8>) -> () fails { VfsError, VfsGuardError } {
+    let resolved = v.resolve_symlinks(abs_path)?
+    if v.dirs.contains(resolved) {
+        fail VfsError.IsDir { path: abs_path.clone() }
+    }
+    let parent = parent_path(resolved)
+    if !v.dirs.contains(parent) {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    let existing = v.files.lookup(resolved) ?? []
+    let next_len = existing.len() + data.len()
+    if vfs_check_write_guard(v, resolved, next_len) is .Err(ge) {
+        v.last_guard_error = .Some(ge.clone())
+        fail ge
+    }
+    let merged = std.bytes.Bytes.with_capacity(next_len)
+    merged.push_bytes(existing.view_of())
+    merged.push_bytes(data.view_of())
+    vfs_update_file_bytes(mut v, resolved, std.bytes.Bytes.into_vec(move merged))
+}
+
+pub fn Vfs.append_file_bytes(mut v: Vfs, abs_path: str, data: Vec<u8>) -> () fails { VfsError } {
+    let resolved = try {
+        v.resolve_symlinks(abs_path)?
+    } catch {
+        VfsGuardError.ReadOnly { path } => {
+            v.last_guard_error = .Some(VfsGuardError.ReadOnly { path })
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+        VfsGuardError.LimitExceeded { reason } => {
+            v.last_guard_error = .Some(VfsGuardError.LimitExceeded { reason })
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+        VfsGuardError.TooManyLinks { path } => {
+            v.last_guard_error = .Some(VfsGuardError.TooManyLinks { path })
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+    }
+    if v.dirs.contains(resolved) {
+        fail VfsError.IsDir { path: abs_path.clone() }
+    }
+    let parent = parent_path(resolved)
+    if !v.dirs.contains(parent) {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    let existing = v.files.lookup(resolved) ?? []
+    let next_len = existing.len() + data.len()
+    if vfs_check_write_guard(v, resolved, next_len) is .Err(ge) {
+        v.last_guard_error = .Some(ge)
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    let merged = std.bytes.Bytes.with_capacity(next_len)
+    merged.push_bytes(existing.view_of())
+    merged.push_bytes(data.view_of())
+    vfs_update_file_bytes(mut v, resolved, std.bytes.Bytes.into_vec(move merged))
+}
+
+pub fn Vfs.append_file(mut v: Vfs, abs_path: str, chunk: str) -> () fails { VfsError } {
+    v.append_file_bytes(abs_path, std.bytes.of_str(chunk))?
+}
+
+pub fn Vfs.mkdir_checked(mut v: Vfs, abs_path: str, parents: bool) -> () fails { VfsError, VfsGuardError } {
+    let real_path = v.resolve_parent_symlinks(abs_path)?
+    if v.files.contains(real_path) || v.symlinks.contains(real_path) {
+        fail VfsError.AlreadyExists { path: abs_path.clone() }
+    }
+    if v.dirs.contains(real_path) {
+        if parents {
+            return
+        }
+        fail VfsError.AlreadyExists { path: abs_path.clone() }
+    }
+    if parents {
+        let parts = split_segments(real_path)
+        let cur = ""
+        for seg in parts {
+            let parent = if cur.is_empty() { "/" } else { cur.clone() }
+            cur.push("/")
+            cur.push(seg)
+            if v.files.contains(cur) {
+                fail VfsError.NotDir { path: cur }
+            }
+            if !v.dirs.contains(cur) {
+                if v.is_read_only(cur) {
+                    v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: cur.clone() })
+                    fail VfsGuardError.ReadOnly { path: cur }
+                }
+                let _ = v.dirs.insert(cur.clone())
+                v.index_add_child_pair(parent, seg)
+            }
+        }
+        return
+    }
+    let parent = parent_path(real_path)
+    if !v.dirs.contains(parent) {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    if v.is_read_only(real_path) {
+        v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
+        fail VfsGuardError.ReadOnly { path: real_path }
+    }
+    let _ = v.dirs.insert(real_path.clone())
+    v.index_add_child(real_path)
+}
+
+pub fn Vfs.mkdir(mut v: Vfs, abs_path: str, parents: bool) -> () fails { VfsError } {
+    let real_path = try {
+        v.resolve_parent_symlinks(abs_path)?
+    } catch {
+        VfsGuardError.ReadOnly { path } => {
+            v.last_guard_error = .Some(VfsGuardError.ReadOnly { path })
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+        VfsGuardError.LimitExceeded { reason } => {
+            v.last_guard_error = .Some(VfsGuardError.LimitExceeded { reason })
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+        VfsGuardError.TooManyLinks { path } => {
+            v.last_guard_error = .Some(VfsGuardError.TooManyLinks { path })
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+    }
+    if v.files.contains(real_path) || v.symlinks.contains(real_path) {
+        fail VfsError.AlreadyExists { path: abs_path.clone() }
+    }
+    if v.dirs.contains(real_path) {
+        if parents {
+            return
+        }
+        fail VfsError.AlreadyExists { path: abs_path.clone() }
+    }
+    if parents {
+        let parts = split_segments(real_path)
+        let cur = ""
+        for seg in parts {
+            let parent = if cur.is_empty() { "/" } else { cur.clone() }
+            cur.push("/")
+            cur.push(seg)
+            if v.files.contains(cur) {
+                fail VfsError.NotDir { path: cur }
+            }
+            if !v.dirs.contains(cur) {
+                if v.is_read_only(cur) {
+                    v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: cur })
+                    fail VfsError.NotFound { path: abs_path.clone() }
+                }
+                let _ = v.dirs.insert(cur.clone())
+                v.index_add_child_pair(parent, seg)
+            }
+        }
+        return
+    }
+    let parent = parent_path(real_path)
+    if !v.dirs.contains(parent) {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    if v.is_read_only(real_path) {
+        v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path })
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    let _ = v.dirs.insert(real_path.clone())
+    v.index_add_child(real_path)
+}
+
+pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, opts: RemoveOptions) -> () fails { VfsError, VfsGuardError } {
+    let real_path = v.resolve_parent_symlinks(abs_path)?
+    if v.omitted_paths.contains(real_path) {
+        v.record_refused(real_path)
+        v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
+        fail VfsGuardError.ReadOnly { path: real_path }
+    }
+    // Symlink itself is removed without following target
+    if v.symlinks.contains(real_path) {
+        if v.is_read_only(real_path) {
+            v.record_refused(real_path)
+            v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
+            fail VfsGuardError.ReadOnly { path: real_path }
+        }
+        let _ = v.symlinks.remove(real_path)
+        v.index_remove_child(real_path)
+        return
+    }
+    if v.files.contains(real_path) {
+        if v.is_read_only(real_path) {
+            v.record_refused(real_path)
+            v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
+            fail VfsGuardError.ReadOnly { path: real_path }
+        }
+        v.journal_record(real_path)
+        if v.files.remove(real_path) is .Some(old) {
+            v.total_bytes = if v.total_bytes >= old.len() { v.total_bytes - old.len() } else { 0 }
+        }
+        v.index_remove_child(real_path)
+        return
+    }
+    if v.dirs.contains(real_path) {
+        if !opts.recursive {
+            fail VfsError.IsDir { path: abs_path.clone() }
+        }
+        if v.is_read_only(real_path) {
+            v.record_refused(real_path)
+            v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
+            fail VfsGuardError.ReadOnly { path: real_path }
+        }
+        let blocked_ro: Option<str> = .None
+        let files_to_rm: Vec<str> = []
+        let links_to_rm: Vec<str> = []
+        let sub_dirs: Vec<str> = []
+        let stack: Vec<str> = [real_path.clone()]
+        while !stack.is_empty() {
+            let cur_dir = stack.pop() catch { NotFound {} => break }
+            sub_dirs.push(cur_dir.clone())
+            let child_paths: Vec<str> = []
+            if v.dir_children.get_view(cur_dir) is .Some(children) {
+                for name in children.items_view() {
+                    let cp = if cur_dir == "/" { "/${name}" } else { "${cur_dir}/${name}" }
+                    child_paths.push(cp)
+                }
+            }
+            for cp in child_paths {
+                if v.files.contains(cp) {
+                    if v.is_read_only(cp) {
+                        v.record_refused(cp)
+                        if blocked_ro.is_none() {
+                            blocked_ro = .Some(cp.clone())
+                        }
+                    } else {
+                        files_to_rm.push(cp.clone())
+                    }
+                }
+                if v.symlinks.contains(cp) {
+                    if v.is_read_only(cp) {
+                        v.record_refused(cp)
+                        if blocked_ro.is_none() {
+                            blocked_ro = .Some(cp.clone())
+                        }
+                    } else {
+                        links_to_rm.push(cp.clone())
+                    }
+                }
+                if v.dirs.contains(cp) {
+                    stack.push(cp.clone())
+                }
+            }
+        }
+        for k in files_to_rm {
+            v.journal_record(k)
+            if v.files.remove(k) is .Some(old) {
+                v.total_bytes = if v.total_bytes >= old.len() { v.total_bytes - old.len() } else { 0 }
+            }
+            v.index_remove_child(k)
+        }
+        for k in links_to_rm {
+            let _ = v.symlinks.remove(k)
+            v.index_remove_child(k)
+        }
+        let dirs_to_rm: Vec<str> = []
+        for d in sub_dirs {
+            if d != "/" && !v.tree_has_read_only(d) {
+                dirs_to_rm.push(d.clone())
+            }
+        }
+        for d in dirs_to_rm {
+            let _ = v.dirs.remove(d)
+            let _ = v.dir_children.remove(d)
+            v.index_remove_child(d)
+        }
+        if blocked_ro is .Some(ro_path) {
+            v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: ro_path.clone() })
+            fail VfsGuardError.ReadOnly { path: ro_path }
+        }
+        return
+    }
+    if opts.force {
+        return
+    }
+    fail VfsError.NotFound { path: abs_path.clone() }
+}
+
+pub fn Vfs.remove(mut v: Vfs, abs_path: str, opts: RemoveOptions) -> () fails { VfsError } {
+    try {
+        v.remove_checked(abs_path, opts)?
+    } catch {
+        VfsGuardError.ReadOnly { path } => {
+            v.last_guard_error = .Some(VfsGuardError.ReadOnly { path })
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+        VfsGuardError.LimitExceeded { reason } => {
+            v.last_guard_error = .Some(VfsGuardError.LimitExceeded { reason })
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+        VfsGuardError.TooManyLinks { path } => {
+            v.last_guard_error = .Some(VfsGuardError.TooManyLinks { path })
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+        _ => ?
+    }
+}
+
+pub fn Vfs.list_dir(v: Vfs, abs_path: str, include_hidden: bool) -> Vec<str> fails { VfsError } {
+    let resolved = try {
+        v.resolve_symlinks(abs_path)?
+    } catch {
+        VfsGuardError.ReadOnly { .. } | VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => {
+            fail VfsError.NotFound { path: abs_path.clone() }
+        }
+    }
+    if !v.dirs.contains(resolved) {
+        if v.files.contains(resolved) {
+            fail VfsError.NotDir { path: abs_path.clone() }
+        }
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    let out: Vec<str> = []
+    if v.dir_children.get_view(resolved) is .Some(children) {
+        for name in children.items_view() {
+            if include_hidden || !name.starts_with(".") {
+                out.push(name.clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn Vfs.diff_changes(v: Vfs) -> Vec<ChangeEntry> {
+    let prefix = if v.root == "/" { "/" } else { "${v.root}/" }
+    let keys: Vec<str> = []
+    let seen = Set.new<str>()
+    for k in v.files.keys_view() {
+        if k.starts_with(prefix) && seen.insert(k.clone()) {
+            keys.push(k.clone())
+        }
+    }
+    for k in v.initial.keys_view() {
+        if k.starts_with(prefix) && seen.insert(k.clone()) {
+            keys.push(k.clone())
+        }
+    }
+    keys.sort()
+    let changes: Vec<ChangeEntry> = []
+    for k in keys {
+        let rel = slice_str(k, prefix.len(), k.len())
+        let now = v.files.get_view(k)
+        let before = v.initial.get_view(k)
+        match (before, now) {
+            (.None, .Some(c)) => {
+                let text = match bytes_to_utf8_opt(c.view_of()) {
+                    .Some(s) => s
+                    .None => "base64:${encode_base64(c.view_of())}"
+                }
+                changes.push(ChangeEntry { path: rel, deleted: false, content: text })
+            }
+            (.Some(old), .Some(c)) => {
+                if !bytes_eq(old.view_of(), c.view_of()) {
+                    let text = match bytes_to_utf8_opt(c.view_of()) {
+                        .Some(s) => s
+                        .None => "base64:${encode_base64(c.view_of())}"
+                    }
+                    changes.push(ChangeEntry { path: rel, deleted: false, content: text })
+                }
+            }
+            (.Some(_), .None) => {
+                changes.push(ChangeEntry { path: rel, deleted: true, content: "" })
+            }
+            (.None, .None) => {}
+        }
+    }
+    changes
+}
+
+pub fn Vfs.diff_changes_binary(v: Vfs) -> Vec<BinaryChangeEntry> {
+    let prefix = if v.root == "/" { "/" } else { "${v.root}/" }
+    let keys: Vec<str> = []
+    let seen = Set.new<str>()
+    for k in v.files.keys_view() {
+        if k.starts_with(prefix) && seen.insert(k.clone()) {
+            keys.push(k.clone())
+        }
+    }
+    for k in v.initial.keys_view() {
+        if k.starts_with(prefix) && seen.insert(k.clone()) {
+            keys.push(k.clone())
+        }
+    }
+    keys.sort()
+    let changes: Vec<BinaryChangeEntry> = []
+    for k in keys {
+        let rel = slice_str(k, prefix.len(), k.len())
+        let now = v.files.get_view(k)
+        let before = v.initial.get_view(k)
+        match (before, now) {
+            (.None, .Some(c)) => {
+                match bytes_to_utf8_opt(c.view_of()) {
+                    .Some(s) => changes.push(BinaryChangeEntry { path: rel, deleted: false, content: s, encoding: "utf8" })
+                    .None => changes.push(BinaryChangeEntry { path: rel, deleted: false, content: encode_base64(c.view_of()), encoding: "base64" })
+                }
+            }
+            (.Some(old), .Some(c)) => {
+                if !bytes_eq(old.view_of(), c.view_of()) {
+                    match bytes_to_utf8_opt(c.view_of()) {
+                        .Some(s) => changes.push(BinaryChangeEntry { path: rel, deleted: false, content: s, encoding: "utf8" })
+                        .None => changes.push(BinaryChangeEntry { path: rel, deleted: false, content: encode_base64(c.view_of()), encoding: "base64" })
+                    }
+                }
+            }
+            (.Some(_), .None) => {
+                changes.push(BinaryChangeEntry { path: rel, deleted: true, content: "", encoding: "utf8" })
+            }
+            (.None, .None) => {}
+        }
+    }
+    changes
+}
+
+priv fn is_clean_abs_path(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || s.byte(0) != '/' {
+        return false
+    }
+    if n == 1 {
+        return true
+    }
+    if s.byte(n - 1) == '/' {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == '/' {
+            let next = i + 1
+            if next < n {
+                let c = s.byte(next)
+                if c == '/' {
+                    return false
+                }
+                if c == '.' {
+                    if next + 1 == n || s.byte(next + 1) == '/' {
+                        return false
+                    }
+                    if s.byte(next + 1) == '.' && (next + 2 == n || s.byte(next + 2) == '/') {
+                        return false
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn normalize_path(cwd: str, input: str) -> str {
+    if input.starts_with("/") && is_clean_abs_path(input) {
+        return input.clone()
+    }
+    let combined = if input.starts_with("/") {
+        input.clone()
+    } else if cwd == "/" {
+        "/${input}"
+    } else {
+        "${cwd}/${input}"
+    }
+    if is_clean_abs_path(combined) {
+        return combined
+    }
+    let raw_segs = split_segments(combined)
+    let stack: Vec<str> = []
+    for seg in raw_segs {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !stack.is_empty() {
+                stack.truncate(stack.len() - 1)
+            }
+        } else {
+            stack.push(seg.clone())
+        }
+    }
+    if stack.is_empty() {
+        return "/"
+    }
+    let out = ""
+    for seg in stack {
+        out.push("/")
+        out.push(seg)
+    }
+    out
+}
+
+pub fn parent_path(abs_path: str) -> str {
+    if is_clean_abs_path(abs_path) {
+        if abs_path == "/" {
+            return "/"
+        }
+        let idx = abs_path.len() - 1
+        while idx > 0 && abs_path.byte(idx) != '/' {
+            idx -= 1
+        }
+        if idx == 0 {
+            return "/"
+        }
+        return slice_str(abs_path, 0, idx)
+    }
+    let parts = split_segments(abs_path)
+    if parts.len() <= 1 {
+        return "/"
+    }
+    let out = ""
+    for i in 0..(parts.len() - 1) {
+        out.push("/")
+        out.push(parts[i])
+    }
+    out
+}
+
+pub fn base_name(abs_path: str) -> str {
+    let parts = split_segments(abs_path)
+    if parts.is_empty() {
+        return "/"
+    }
+    parts[parts.len() - 1].clone()
+}
+
+pub fn split_segments(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = p.split("/")
+    for seg in parts {
+        if !seg.is_empty() {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+pub fn slice_str(s: str, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(if end > start { end - start } else { 0 })
+    let lo = if start > s.len() { s.len() } else { start }
+    let hi = if end > s.len() { s.len() } else { end }
+    for i in lo..hi {
+        b.push_byte(s.byte(i))
+    }
+    b.to_str() ?? ""
+}
