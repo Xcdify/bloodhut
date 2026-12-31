@@ -19,6 +19,32 @@ def eq(a, b):
 
 @test
 def _():
+    "names that can't be there don't block a hut"
+    h = new(files={'a.txt': '1'}); put = lambda p: call('PUT', f'/huts/{h}/files?path=' + p, 'x', raw=True)[0]
+    eq([put('a.txt/b'), put('n' * 300), put('a%00b'), put('')], [500, 500, 400, 400]); r = run(h, 'uname; ls; cat a.txt'); eq((r['code'], r['out']), (0, 'Linux\na.txt\n1')); end(h)
+    h = new(); run(h, 'echo a > f; echo b > f/g'); eq(run(h, 'uname; cat f')['out'], 'Linux\na\n'); end(h)
+@test
+def _():
+    "variables that change bash or the tools count, or not, as in bash"
+    for e, c, o in (({'POSIXLY_CORRECT': '1'}, 'pwd; echo x > made; ls /work', '/work\nmade\n'), ({'IFS': ','}, 'x=a,b; for i in $x; do echo $i; done', 'a,b\n'), ({'PWD': '/x'}, 'pwd', '/work\n'), ({'OPTIND': '3'}, 'echo $OPTIND', '1\n'), ({'A': 'b c'}, 'echo "$A"', 'b c\n')):
+        h = new(env=e); eq(run(h, c)['out'], o); end(h)
+@test
+def _():
+    "a hut can sleep again right after it woke up, many times"
+    h = new(only='linux'); run(h, 'echo 0 > /tmp/n')
+    for i in range(1, 7): eq(call('POST', f'/huts/{h}/sleep')['lives'], 'asleep'); r = run(h, f'cat /tmp/n; echo {i} > /tmp/n'); eq(r['out'], f'{i - 1}\n'); time.sleep((0, .12, .24)[i % 3])
+    call('POST', f'/huts/{h}/sleep'); time.sleep(.8); eq(run(h, 'cat /tmp/n')['out'], '6\n'); end(h)
+@test
+def _():
+    "a script can't lose the wrapper around it"
+    h = new(only='linux'); r = run(h, 'set -C; echo x > n; cd /tmp'); eq((r['err'], r['cwd']), ('', '/tmp')); run(h, 'umount /run/hut; rm -rf /run/hut'); r = run(h, 'echo ok; cd /usr'); eq((r['code'], r['out'], r['cwd']), (0, 'ok\n', '/usr'))
+    run(h, 'mkdir -p /work/d; ln -s d /work/l; cd /work/l'); eq(run(h, 'pwd; cd ..; pwd')['out'], '/work/l\n/work\n'); end(h)
+@test
+def _():
+    "writing to a link writes the file it leads to"
+    h = new(files={'r': 'old'}); run(h, 'ln -s r l'); call('PUT', f'/huts/{h}/files?path=l', 'new'); eq(run(h, 'cat r; readlink l')['out'], 'newl\n'.replace('newl', 'newr')); end(h)
+@test
+def _():
     "the machine server can break: huts live on, and new ones come"
     h = new(only='linux'); run(h, 'echo kept > /tmp/k; sleep 300 > /dev/null 2>&1 &'); front = subprocess.check_output(['lsof', '-ti', f'tcp:{PORT}', '-sTCP:LISTEN']).split()[0]; server = [int(p) for p in subprocess.check_output(['pgrep', '-P', front, '-f', 'mitosis serve machines']).split()]
     eq(len(server), 1); os.kill(server[0], signal.SIGKILL); time.sleep(1.5)

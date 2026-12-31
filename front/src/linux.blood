@@ -6,8 +6,6 @@ pub struct Trouble { why: str }
 
 pub fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
 
-/// The snapshot that every machine is a copy of. Another number here has it made again.
-pub const BASE: str = "ready5"
 
 @derive(std.Json)
 priv struct Machine { id: str, memory_bytes: u64 = 0 }

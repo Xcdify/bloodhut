@@ -22,6 +22,8 @@ struct StdinBuf {
     pos: u64
     /// For Bloodhut: a command that reads in blocks used this, so nobody knows how much is left.
     taken: bool = false
+    /// For Bloodhut: this is the input of `$( )`, which in Linux is that of the command around it.
+    unknown: bool = false
 }
 
 priv fn StdinBuf.remaining(sb: StdinBuf) -> str {
@@ -511,10 +513,16 @@ priv fn ShellState.eval_pipeline(mut st: ShellState, pl: Pipeline, mut sb: Stdin
                 flow: FlowKind.Exit { code: 126 }
             }
         }
+        if idx > 0 && st.opt_pipefail && st.breaks_off(pl.commands[idx - 1], pl.commands[idx], cur_in.len()) { st.vfs.leave("a pipe that breaks off") }
         let sub_st = st.clone_for_subshell()
-        let stage_sb = StdinBuf { data: cur_in.clone(), pos: 0 }
+        let stage_sb = StdinBuf { data: cur_in.clone(), pos: 0, taken: idx == 0 && sb.taken, unknown: idx == 0 && sb.unknown }
         let res = sub_st.eval_command(pl.commands[idx], mut stage_sb, in_cond || pl.negated)
         st.restore_vfs_from_subshell(mut sub_st)
+        // For Bloodhut: what the first command took is gone for the next one outside the pipe.
+        if idx == 0 {
+            sb.pos += stage_sb.pos
+            sb.taken = stage_sb.taken
+        }
         st.vfs.next_stage()
 
         let pipe_err = idx < pl.pipe_stderr.len() && pl.pipe_stderr[idx]
@@ -1555,8 +1563,8 @@ priv fn ShellState.dispatch_command(
     if st.vfs.strict {
         let why = st.unsure(cmd_name, args, if deaf(cmd_name) { "" } else { sb.remaining() })
         if why is .None { why = st.clashes(cmd_name, args) }
-        if why is .None && sb.pos < sb.data.len() && (cmd_name == "read" || !deaf(cmd_name) && takes_input(cmd_name, args)) {
-            if sb.taken { why = .Some("input that two commands share") }
+        if why is .None && (sb.unknown || sb.pos < sb.data.len()) && (cmd_name == "read" || !deaf(cmd_name) && takes_input(cmd_name, args)) {
+            if sb.unknown { why = .Some("input inside a word") } else if sb.taken { why = .Some("input that two commands share") }
             sb.taken = !one_of(cmd_name, ["read", "mapfile", "readarray"])
         }
         if why is .Some(w) {
@@ -3069,7 +3077,7 @@ priv fn ShellState.eval_cmd_sub(mut st: ShellState, script: str, mut exp_err: st
     if st.vfs.strict && begins.starts_with("<") { st.vfs.leave("a file as a word") }
     let sub_st = st.clone_for_subshell()
     sub_st.call_depth = st.call_depth + 1
-    let sb = StdinBuf { data: "", pos: 0 }
+    let sb = StdinBuf { data: "", pos: 0, unknown: true }
     let res = sub_st.eval_list(prog, mut sb, false)
     st.restore_vfs_from_subshell(mut sub_st)
     exp_err.push(res.stderr)
@@ -3202,6 +3210,8 @@ priv fn ShellState.expand_param_list(
         return [std.text.show(items.len())]
     }
     st.no_order(name)
+    if st.vfs.strict && name == "*" && !(op is ParamOp.Plain) { st.vfs.leave("a change to all words at once") }
+    if st.vfs.strict && _quoted && dollar_quote(op) { st.vfs.leave("$$'…' in quotes") }
 
     let items = if name == "@" && subscript.is_none() {
         st.pos_params.clone()
@@ -3221,7 +3231,10 @@ priv fn ShellState.expand_param_list(
                 }
             }
             let total = items.len().to_i64()
-            let start = if off_val < 0 { total + off_val } else { off_val }
+            // For Bloodhut: `$@` counts from $0, and lists count from their first word.
+            let words = name == "@" || name == "*"
+            if words && off_val == 0 || total + off_val < 0 { st.vfs.leave("a part of all words that begins before the first") }
+            let start = if off_val < 0 { total + off_val } else if words { off_val - 1 } else { off_val }
             if start < 0 || start >= total {
                 return []
             }
@@ -3293,6 +3306,9 @@ priv fn ShellState.expand_param_scalar(
     mut exp_abort: bool
 ) -> str {
     if st.vfs.strict && !_quoted && quoted_default(op) { st.vfs.leave("quotes in a default") }
+    let all = name == "*" || name == "@" || subscript_is_star(subscript) || subscript_is_at(subscript)
+    if st.vfs.strict && all && !(op is ParamOp.Plain || op is ParamOp.Len || op is ParamOp.ArrayKeys) { st.vfs.leave("a change to all words at once") }
+    if st.vfs.strict && _quoted && dollar_quote(op) { st.vfs.leave("$$'…' in quotes") }
     if op is ParamOp.ArrayKeys {
         st.no_order(name)
         let keys = st.get_array_keys(name)

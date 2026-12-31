@@ -177,6 +177,7 @@ fn ShellState.open_outputs(mut st: ShellState, redirs: Vec<RedirKind>, mut names
         if name.len() == 0 || name.ends_with("/") || st.elsewhere(name) { return st.vfs.leave(name) }
         let path = normalize_path(st.cwd, name)
         if st.vfs.through_link(path) { return st.vfs.leave("writing through a link") }
+        if st.vfs.impossible(path) { return st.vfs.leave("a file that can't be there") }
         if st.vfs.is_odd(path) { return st.vfs.leave("a file that isn't text") }
         if one_of(path, st.vfs.open_outs) { return st.vfs.leave("a file that is written twice at once") }
         // `sort < a > a` reads a file that is empty by then.
@@ -303,6 +304,49 @@ fn ShellState.errexit_unsure(st: ShellState, pl: Pipeline, in_cond: bool) -> boo
     false
 }
 
+/// With `pipefail` it counts whether a command stops reading before the one in front of it has written everything.
+fn ShellState.breaks_off(st: ShellState, before: Command, next: Command, bytes: u64) -> bool {
+    if !st.vfs.strict || bytes == 0 { return false }
+    // A plain command writes in one go, and what fits in a pipe is gone before anybody can stop reading.
+    let one_go = before is Command.Simple { .. } && st.functions.is_empty()
+    if one_go && bytes < 60_000 { return false }
+    if next is Command.Simple { cmd } && cmd.args.len() > 0 && cmd.args[0] is CmdArg.WordArg { word } {
+        let name = unquoted_literal_text(word) ?? ""
+        return !one_of(name, ["cat", "sort", "wc", "tail", "tr", "uniq", "cut", "tee", "tac", "rev", "nl", "paste", "base64", "md5sum", "sha1sum", "sha256sum", "jq"])
+    }
+    true
+}
+
+/// Is there a `$'…'` in what belongs to this change of a variable? Between double quotes the simulation reads it as text.
+fn dollar_quote(op: ParamOp) -> bool {
+    let words: Vec<Word> = match op {
+        ParamOp.ReplaceFirst { pat, rep } | ParamOp.ReplaceAll { pat, rep } | ParamOp.ReplacePrefix { pat, rep } | ParamOp.ReplaceSuffix { pat, rep } => [pat.clone(), rep.clone()]
+        ParamOp.TrimPrefixShort { pat } | ParamOp.TrimPrefixLong { pat } | ParamOp.TrimSuffixShort { pat } | ParamOp.TrimSuffixLong { pat } => [pat.clone()]
+        ParamOp.DefaultUnsetOrEmpty { word } | ParamOp.DefaultUnset { word } | ParamOp.AssignUnsetOrEmpty { word } | ParamOp.AssignUnset { word } | ParamOp.AltSetNonEmpty { word } | ParamOp.AltSet { word } => [word.clone()]
+        _ => []
+    }
+    for w in words {
+        let all = ""
+        for p in w.parts { if p is WordPart.Literal { text, .. } { all.push(text) } }
+        if all.contains("$$'") { return true }
+    }
+    false
+}
+
+/// A name that Linux can't store: one with more than 255 bytes, or in a folder that is a file.
+pub fn Vfs.impossible(v: Vfs, path: str) -> bool {
+    if path.len() > 4000 { return true }
+    let so_far = ""
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i].len() == 0 { continue }
+        if parts[i].len() > 255 { return true }
+        so_far.push("/${parts[i]}")
+        if i + 1 < parts.len() && v.is_file(so_far) { return true }
+    }
+    false
+}
+
 /// The simulation keeps the names in an array in another order than bash.
 fn ShellState.no_order(mut st: ShellState, name: str) {
     if st.vfs.strict && st.assoc_arrays.get_view(name) is .Some(m) && m.len() > 1 { st.vfs.leave("the order of an array with names") }
@@ -358,6 +402,7 @@ priv fn strange_escape(name: str, args: Vec<str>) -> bool {
 fn ShellState.rare_name(st: ShellState, name: str, args: Vec<str>, a: str, last: bool) -> Option<str> {
     if a.len() == 0 { return .Some("an empty name") }
     let path = normalize_path(st.cwd, a)
+    if st.vfs.impossible(path) { return .Some("a file that can't be there") }
     let dir = st.vfs.is_dir(path)
     let searches = one_of(name, ["grep", "egrep", "fgrep"]) && recursive(args)
     if a.ends_with("/") {
@@ -474,6 +519,12 @@ priv fn is_ascii(s: [u8]) -> bool {
     true
 }
 
+/// Letters, digits, points and new lines.
+priv fn only_versions(s: [u8]) -> bool {
+    for c in s { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '\n') { return false } }
+    true
+}
+
 /// Text that names one of Linux's own folders, in a program for sed or awk.
 priv fn names_linux(s: str) -> bool {
     for dir in ["/etc/", "/usr/", "/proc/", "/var/", "/bin/", "/home/", "/root", "/dev/", "/sys/", "/opt/", "/lib", "/run/"] {
@@ -513,6 +564,15 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
         }
         "break" | "continue" => if st.loop_depth == 0 || args.len() > 0 && (std.num.parse_u64(args[0]) ?? 1000) > st.loop_depth { return .Some("$name outside a loop") }
         "ln" => if st.ln_unsure(args) { return .Some("ln that isn't plain") }
+        // For versions Linux puts letters before other signs.
+        "sort" => {
+            let versions = false
+            for a in args { if a.len() > 1 && a.byte(0) == '-' && a.contains("V") { versions = true } }
+            if versions {
+                if !only_versions(stdin) { return .Some("sort -V of more than numbers and letters") }
+                for a in args { if st.vfs.read_bytes_view(normalize_path(st.cwd, a)) is .Some(f) && !only_versions(f.view_of()) { return .Some("sort -V of more than numbers and letters") } }
+            }
+        }
         // Two different programs can describe the same difference in different ways.
         "diff" => if !one_of("-q", args) && !one_of("-rq", args) && !one_of("-qr", args) { return .Some("diff") }
         "tr" => {

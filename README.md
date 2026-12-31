@@ -43,7 +43,7 @@ On an M1 Max, from asking until the first command has answered:
 | real Linux, and a machine was waiting | 2.4 ms | 3.6 ms |
 | real Linux, and the machine had to be made | 13 ms | 14 ms |
 | a simulated hut with 20 files becomes Linux and runs Python | 16 ms | 19 ms |
-| a sleeping hut wakes up, with its memory | 6.6 ms | 76 ms |
+| a sleeping hut wakes up, with its memory | 75 ms | 110 ms |
 | a copy of a running hut, with a Python program of some 40 MB in it | 307 ms | 434 ms |
 | 100 simulated huts at once | 6.3 ms | 11 ms |
 | 100 real Linux huts at once | 225 ms | 301 ms |
@@ -68,6 +68,7 @@ Hosted sandboxes, measured over the internet by others: boat takes 1.1 s and Age
 - **More than one processor per machine.** On a Mac, Mitosis then answers 10 ms later.
 - About 120 machines at once, which is what macOS allows.
 - No terminal programs such as `vim`, no output while a command still runs, and no ports to the outside.
+- A copy of a hut has the programs that run in the background, but not the command that is still running at that moment.
 - `find` and `grep -r` list files by name in the simulation. Linux lists them in the order of its disk, which can be any order.
 
 ## Where it comes from

@@ -131,8 +131,8 @@ priv fn serve(o: Options) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std
         defer std.sys.IoChild.abort(move server)
         for m in linux().machines()? { let _ = try linux().end(m) }
         // Nobody knows the huts of an earlier time any more, and a base from an earlier version is of no use.
-        for s in linux().snapshots()? { if s != BASE { let _ = try linux().forget(s) } }
-        if !linux().has_snapshot(BASE) {
+        for s in linux().snapshots()? { if s != base() { let _ = try linux().forget(s) } }
+        if !linux().has_snapshot(base()) {
             say("Preparing the machine that all others are a copy of. This happens once …")
             prepare()?
         }
@@ -181,18 +181,29 @@ priv fn serve(o: Options) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std
     }
 }
 
+/// What runs in Linux before it is saved. A machine keeps in memory what it writes, for up to ten minutes, and never waits
+/// for the drive: when this computer loses its power the huts are gone anyway. With many machines at once, those waits would
+/// stop them all.
+priv const WARM: str = "hostname hut; mount -o remount,barrier=0,commit=600 / && sysctl -qw vm.dirty_expire_centisecs=60000 vm.dirty_writeback_centisecs=6000 && mount -t cgroup2 none /sys/fs/cgroup; modprobe -a overlay bridge veth br_netfilter nf_tables nft_chain_nat nft_compat xt_conntrack xt_MASQUERADE xt_addrtype; sysctl -qw net.ipv4.ip_forward=1; mkdir -p /work /run/hut && mount -t tmpfs -o mode=700 none /run/hut && cd /work && python3 -c 'import json, re, os, sys, subprocess, urllib.request' && node -e 'require(\"fs\"); require(\"http\")' && git --version && npm --version && gcc --version && rg --version && jq --version && curl --version && ls -la / && rm -rf /tmp/* /root/.npm && sync"
+
+/// The snapshot that every machine is a copy of. Its name comes from what is in it, so that it is made again after a change.
+pub fn base() -> str {
+    let n: u64 = 0xcbf2_9ce4_8422_2325
+    for c in std.bytes.of_str("$BEFORE$WARM") { n = (n ^ c.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    "ready-${std.text.fmt_hex_u64(n, 1)}"
+}
+
 /// Boots Linux once, starts the programs that people use so that they are in memory, and saves it like that. What we write in
 /// a machine ourselves goes to /run/hut, which is in memory: a machine that wrote to its disk takes much longer to end.
 priv fn prepare() needs { Where, std.sys.Unix, std.sys.Net } fails { Trouble } {
     let made = linux().make("base", 1, true, 2048)?
     let m = made.get_cloned(0) ?? fail trouble("Linux didn't boot. See machines.log.")
-    let warm = "hostname hut; mount -t cgroup2 none /sys/fs/cgroup; modprobe -a overlay bridge veth br_netfilter nf_tables nft_chain_nat nft_compat xt_conntrack xt_MASQUERADE xt_addrtype; sysctl -qw net.ipv4.ip_forward=1; mkdir -p /work /run/hut && mount -t tmpfs -o mode=700 none /run/hut && cd /work && python3 -c 'import json, re, os, sys, subprocess, urllib.request' && node -e 'require(\"fs\"); require(\"http\")' && git --version && npm --version && gcc --version && rg --version && jq --version && curl --version && ls -la / && rm -rf /tmp/* /root/.npm && sync"
     let env = [e.clone() for e in HOME.to_vec()]
-    let r = linux().run(m, ["bash", "-c", warm], env, "/", "", 120_000)?
+    let r = linux().run(m, ["bash", "-c", WARM], env, "/", "", 120_000)?
     if r.exit_code != 0 { fail trouble("Preparing the machine failed: ${r.stderr}") }
     // Every command starts with this file.
     linux().put(m, "/etc/hut.sh", std.bytes.of_str(BEFORE), 0o644)?
-    linux().save(m, BASE)?
+    linux().save(m, base())?
     linux().end(m)?
 }
 
@@ -203,7 +214,7 @@ priv fn keep_warm(most: u64, stop: std.sync.Atomic<bool>) needs { Yard, Where, s
             std.sys.Clock.sleep(std.time.millis(2))
             continue
         }
-        let r = try linux().make(BASE, 1, true, 0)
+        let r = try linux().make(base(), 1, true, 0)
         match r {
             .Ok(made) => for m in made {
                 // Linux reads its memory from the snapshot when it needs it. What every command needs can be there already.

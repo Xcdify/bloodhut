@@ -25,7 +25,7 @@ def burst(n, body):
     """n huts at the same moment, each from a visitor of its own."""
     out = []; ids = []; go = threading.Barrier(n + 1)
     def one():
-        c = conn(); b = json.dumps(body); go.wait(); t = time.perf_counter(); c.request('POST', '/huts', b); r = json.loads(c.getresponse().read()); out.append((time.perf_counter() - t) * 1e3); assert r['first']['code'] == 0, r; ids.append(r['id']); c.close()
+        c = conn(); b = json.dumps(body); go.wait(); t = time.perf_counter(); c.request('POST', '/huts', b); r = json.loads(c.getresponse().read()); out.append((time.perf_counter() - t) * 1e3); assert r['first']['code'] == 0 and r['lives'] == ('linux' if 'only' in body else 'simulated'), r; ids.append(r['id']); c.close()
     ts = [threading.Thread(target=one) for _ in range(n)]; [t.start() for t in ts]; go.wait(); t = time.perf_counter(); [x.join() for x in ts]; all_ = (time.perf_counter() - t) * 1e3
     for i in ids: end(i)
     return out, all_
@@ -53,7 +53,7 @@ def forked(): c = call('POST', f'/huts/{h}/fork', {'count': 1})['huts'][0]['id']
 for _ in range(20): t, c = ms(forked); x.append(t); end(c)
 note('Linux: copy of a running hut + first command', x); x = []
 def woken(): r = call('POST', f'/huts/{h}/run', {'cmd': 'pgrep -c python3'}); assert r['out'] == '1\n'
-for _ in range(15): call('POST', f'/huts/{h}/sleep'); time.sleep(.05); x.append(ms(woken)[0])
+for _ in range(15): r = call('POST', f'/huts/{h}/sleep'); assert r['lives'] == 'asleep', r; time.sleep(.5); x.append(ms(woken)[0])
 note('Linux: asleep, and awake + first command', x); end(h)
 for n, k, b in ((100, 'simulated', {'cmd': 'echo hi | wc -c'}), (100, 'Linux', {'only': 'linux', 'cmd': 'uname -s'})):
     a = []; w = []

@@ -80,7 +80,7 @@ fn answer(mut huts: Map<u64, Hut>, m: bloodhut.wire.Message, mut out: std.bytes.
             let data: Vec<u8> = if m.parts.len() > 1 { m.parts[1].clone() } else { [] }
             hut.files.begin_run(m.number(2))
             hut.files.strict = true
-            let fits = !bloodkit.outside("/work", path) && !hut.files.through_link(path) && data.len() <= LIMITS.max_file_size && hut.files.total_bytes + data.len() <= LIMITS.max_vfs_bytes && hut.files.files.len() < LIMITS.max_file_count && !hut.files.is_dir(path)
+            let fits = !bloodkit.outside("/work", path) && !hut.files.through_link(path) && !hut.files.impossible(path) && data.len() <= LIMITS.max_file_size && hut.files.total_bytes + data.len() <= LIMITS.max_vfs_bytes && hut.files.files.len() < LIMITS.max_file_count && !hut.files.is_dir(path)
             if fits {
                 hut.files.ensure_parent_dirs(path)
                 fits = (try hut.files.write_file_bytes(path, data)) is .Ok(_)

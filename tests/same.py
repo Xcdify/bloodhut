@@ -13,13 +13,14 @@ give another answer.
 """
 import collections, glob, http.client, json, os, random, sys, threading, time, urllib.parse
 PORT = int(os.environ.get('PORT', 7474)); THREADS = int(os.environ.get('THREADS', 6)); LIMIT = float(os.environ.get('LIMIT', 55))
-local = threading.local()
+local = threading.local(); errors = []
 def call(m, p, b=None):
     if not hasattr(local, 'c'): local.c = http.client.HTTPConnection('localhost', PORT, timeout=60)
     for again in (1, 0):
         try:
-            local.c.request(m, p, b if isinstance(b, bytes) else json.dumps(b) if b is not None else None); r = local.c.getresponse(); d = r.read()
-            return json.loads(d) if d else None
+            local.c.request(m, p, b if isinstance(b, bytes) else json.dumps(b) if b is not None else None); r = local.c.getresponse(); d = r.read(); d = json.loads(d) if d else None
+            if r.status >= 400: errors.append((m, p[:40], d, (b if isinstance(b, str) else str(b))[:80]))
+            return d
         except (http.client.HTTPException, OSError):
             local.c = http.client.HTTPConnection('localhost', PORT, timeout=60)
             if not again: raise
@@ -71,6 +72,7 @@ def go(cases, name):
             print(f'    {k}, line {j + 1}: simulated {x[j:j + 2]}\n    {" " * len(k)}          Linux     {y[j:j + 2]}')
     print(f"\n{name}: {n['all']} scripts in {time.time() - t0:.0f} s. " + ', '.join(f'{v} {k}' for k, v in n.items() if k != 'all'))
     print('left because of: ' + ', '.join(f'{k} {v}' for k, v in why.most_common(18)))
+    for e in errors[:9]: print('the server failed:', *e)
     return n['wrong']
 
 # Scripts at random, from what the simulation says it can do.

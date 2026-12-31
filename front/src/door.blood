@@ -217,6 +217,7 @@ priv fn route(r: Asked) -> Answer needs { Yard, Shells, Where, std.sys.Random, s
         "files" => {
             if !r.query.starts_with("path=") { return wrong(400, "Say which file, with ?path=") }
             let path = decoded(r.query[5..])
+            if path.len() == 0 || path.contains("\0") { return wrong(400, "That can't be the name of a file.") }
             if r.method == "PUT" {
                 put_file(id, path, r.body)?
                 return Answer { status: 204, kind: "application/json", body: [] }

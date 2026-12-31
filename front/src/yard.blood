@@ -5,8 +5,9 @@ pub enum Place {
     /// In a program that simulates it.
     Quick { shell: u64, life: u64 }
     Linux { machine: str }
-    /// Saved on the disk, with its memory. It takes no memory here.
-    Asleep
+    /// Saved on the disk, with its memory. It takes no memory here. Every time gets a name of its own, because the snapshot of
+    /// the last time may still have to go.
+    Asleep { saved: str }
 }
 
 /// Something that happened in a simulated hut. If its program breaks, all of it is done again in Linux.
@@ -42,7 +43,7 @@ pub fn Hut.where_(h: Hut) -> str {
     match h.place {
         .Quick { .. } => "simulated"
         .Linux { .. } => "linux"
-        .Asleep => "asleep"
+        .Asleep { .. } => "asleep"
     }
 }
 

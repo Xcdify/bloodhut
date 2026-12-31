@@ -154,3 +154,27 @@ echo a > x; ln -s x l; find -type f | sort; find . -name l; find l -type f
 x=3; while ((x--)); do echo $x; done > n; cat n; tac n > n2; paste n n2
 printf 'b\na\n' > a; sort a | tee a.sorted | head -1; cat a.sorted
 mkdir -p src/x; touch src/x/{1,2}; for f in src/x/*; do echo $f; done | while read f; do mv $f $f.bak; done; ls src/x
+f() { echo "${@:2}"; echo "${@:1}" "${@: -1}" "${@:2:1}" "${*:2}"; }; f a b c
+f() { shift; echo "$@"; echo "${@:3}."; }; f a b c d
+set -- a b c; echo "${@:2}"; echo "${@:0:2}"; for x in "${@:2}"; do echo "<$x>"; done
+a=(x y z); echo "${a[@]:1}" "${a[*]:1}" "${a[@]: -1}" "${a[@]/y/Y}" "${a[*]/z/Z}"
+f() { x=$(cat); echo "<$x>"; }; echo hi | f
+f() { local n; n=$(wc -l); echo "$n"; }; printf 'a\nb\n' | f
+echo hi | { x=$(cat); echo "<$x>"; }
+echo hi | { x=$(echo a | tr a b); cat; echo "$x"; }
+printf 'a\nb\n' | while read x; do y=$(echo "$x" | tr a-z A-Z); echo "$y"; done
+echo abc | (x=$(head -c 2); echo "$x")
+set -euo pipefail; seq 50000 | head -1; echo end
+set -euo pipefail; seq 5 | head -1; echo end
+set -o pipefail; seq 50000 | grep -q 5; echo $?; seq 50000 | sort -n | tail -1; echo $?
+set -o pipefail; printf 'b\na\n' | sort | head -1; echo $?; for i in 1 2 3; do echo $i; done | head -1 > /dev/null; echo done
+printf 'a\nb\nc\n' > a.txt; { head -1 | tr a-z A-Z; cat; } < a.txt
+printf 'a\nb\nc\n' > a.txt; while read -r l; do cat | wc -l; done < a.txt
+printf 'a\nb\nc\n' > a.txt; { cat | wc -l; cat; echo end; } < a.txt
+printf 'a\nb\nc\n' > a.txt; { read x | cat; cat; } < a.txt
+s=a,b; echo "${s//,/$'\n'}"; echo ${s//,/$'\n'}
+s=$'a\nb'; echo "${s//$'\n'/,}"; echo "${s%%$'\n'*}"; echo "${n:-$'x\ty'}"
+echo a > f; echo b > f/g; echo $?; ls
+echo a > f; mkdir -p f/g 2> /dev/null; echo $?; touch f/h 2> /dev/null; echo $?; cp f f/i 2> /dev/null; echo $?
+n=$(printf 'x%.0s' {1..300}); echo a > $n 2> /dev/null; echo $?; touch $n 2> /dev/null; echo $?; ls | wc -l
+set -C; echo x > n1; echo y > n1; cat n1
