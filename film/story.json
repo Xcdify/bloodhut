@@ -1,0 +1,26 @@
+[
+ {
+  "cmd": "ls",
+  "out": "report.py\nsales.csv",
+  "ran": "simulated",
+  "ms": 0.06
+ },
+ {
+  "cmd": "grep -c Berlin sales.csv",
+  "out": "1300",
+  "ran": "simulated",
+  "ms": 0.1
+ },
+ {
+  "cmd": "python3 report.py",
+  "out": "Berlin sold most: 272,029",
+  "ran": "linux",
+  "ms": 22.36
+ },
+ {
+  "cmd": "docker run --rm alpine echo hello",
+  "out": "hello",
+  "ran": "linux",
+  "ms": 3169.08
+ }
+]
