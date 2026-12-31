@@ -19,7 +19,7 @@ if [ "$(git -C "$M" rev-parse HEAD 2>/dev/null)" != "$COMMIT" ]; then
 fi
 # Alpine keeps only the newest build of a package, so its name of today is looked up. And of everything for Linux, only the
 # agent inside the machine is needed here.
-curl -fsSL "$ALPINE/" > "$LOG/alpine.html"
+curl --retry 5 -fsSL "$ALPINE/" > "$LOG/alpine.html"
 newest() { grep -o "$1-r[0-9]*\.apk" "$LOG/alpine.html" | sort -V | tail -1 | sed 's/\.apk$//' | grep . || { echo "Alpine has no $1 any more. Please report this." >&2; exit 1; }; }
 MUSL=$(newest musl-dev-1.2.6) RT=$(newest compiler-rt-23.1.6)
 sed -e '/^headers=/,$d' -e "s/musl-dev-1.2.6-r[0-9]*/$MUSL/" -e "s/compiler-rt-23.1.6-r[0-9]*/$RT/" "$M/tools/build-linux.sh" > "$M/tools/build-agent.sh"

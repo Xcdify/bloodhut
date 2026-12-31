@@ -1501,7 +1501,7 @@ priv fn AwkRuntime.eval_expr(mut rt: AwkRuntime, expr: AwkExpr) -> Result<AwkVal
                     else if op == "-=" { a - b }
                     else if op == "*=" { a * b }
                     else if op == "/=" { if b == 0.0 { return .Err("awk: division by zero") } else { a / b } }
-                    else if op == "%=" { if b == 0.0 { return .Err("awk: division by zero") } else { a - std.f64.trunc(a / b) * b } }
+                    else if op == "%=" { if b == 0.0 { return .Err("awk: division by zero") } else { left_over(a, b) } }
                     else { std.f64.pow(a, b) }
                 AwkVal.Num { val: r }
             }
@@ -1539,7 +1539,7 @@ priv fn AwkRuntime.eval_expr(mut rt: AwkRuntime, expr: AwkExpr) -> Result<AwkVal
             }
             if op == "%" {
                 if b == 0.0 { return .Err("awk: division by zero") }
-                return .Ok(AwkVal.Num { val: a - std.f64.trunc(a / b) * b })
+                return .Ok(AwkVal.Num { val: left_over(a, b) })
             }
             if op == "^" { return .Ok(AwkVal.Num { val: std.f64.pow(a, b) }) }
             .Err("awk: unknown operator $op")
@@ -1901,9 +1901,6 @@ priv fn awk_format_printf(vals: Vec<AwkVal>) -> str {
             let iv = std.f64.trunc(awk_to_num(val)).to_i64()
             let uv = if iv < 0 { 0 } else { iv.to_u64() }
             std.text.show(uv)
-        } else if (spec == 'x' || spec == 'X' || spec == 'o') && (awk_to_num(val) < 0.0 || awk_to_num(val) > 9.0e15) {
-            // For Bloodhut: awk writes what doesn't fit in a plain way.
-            awk_text(awk_to_num(val))
         } else if spec == 'x' || spec == 'X' {
             let iv = std.f64.trunc(awk_to_num(val)).to_i64()
             let uv = if iv < 0 { 0 } else { iv.to_u64() }

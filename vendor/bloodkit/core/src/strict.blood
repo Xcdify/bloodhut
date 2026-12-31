@@ -1058,7 +1058,33 @@ fn jq_text(x: f64) -> str {
     if std.f64.trunc(x) == x && std.f64.abs(x) < 1.0e17 { return whole_text(x) }
     let out = ""
     std.text.push_f64_shortest(mut out, x)
-    out
+    if std.f64.abs(x) >= 1.0e-4 { return out }
+    // Small numbers get an exponent of at least two digits: 4.8e-06.
+    let body = if x < 0.0 { out[1..].clone() } else { out.clone() }
+    let mark = body.find("e") ?? body.len()
+    let power: i64 = if mark < body.len() { std.num.parse_i64(body[mark + 1..]) ?? 0 } else { 0 }
+    let digits = body[..mark].clone().replace(".", "")
+    // The first digit that counts stands before the point.
+    let zeros: u64 = 0
+    while zeros + 1 < digits.len() && digits.byte(zeros) == '0' { zeros += 1 }
+    let small = zeros.to_i64() - power
+    let rest = digits[zeros + 1..].clone()
+    "${if x < 0.0 { "-" } else { "" }}${digits[zeros..zeros + 1]}${if rest.len() > 0 { ".$rest" } else { "" }}e-${if small < 10 { "0" } else { "" }}$small"
+}
+
+/// What is left of `a` when `b` is taken out of it as often as it fits. Nothing is rounded on the way.
+fn left_over(a: f64, b: f64) -> f64 {
+    let x = std.f64.abs(a)
+    let y = std.f64.abs(b)
+    if std.f64.is_nan(a) || std.f64.is_nan(b) || std.f64.is_infinite(a) || y == 0.0 { return (a - a) / (b - b) }
+    if std.f64.is_infinite(b) { return a }
+    let part = y
+    while part * 2.0 <= x { part = part * 2.0 }
+    while part >= y {
+        if x >= part { x = x - part }
+        part = part / 2.0
+    }
+    if a < 0.0 { 0.0 - x } else { x }
 }
 
 priv fn without_zeros(s: str) -> str {
@@ -1107,7 +1133,7 @@ priv fn rare_format(p: str) -> bool {
         }
         i += 1
         while i < p.len() && has("-+ #0123456789.", p.byte(i)) { i += 1 }
-        if i < p.len() && has("eEgGaAu*'", p.byte(i)) { return true }
+        if i < p.len() && has("eEgGaAuxXoc*'", p.byte(i)) { return true }
         i += 1
     }
     false
@@ -1164,6 +1190,12 @@ fn number_cmp(a: str, b: str) -> Ordering {
         Ordering.Greater => Ordering.Less
         Ordering.Equal => Ordering.Equal
     }
+}
+
+test "numbers as jq and awk write them" {
+    assert jq_text(-0.0000048) == "-4.8e-06" && jq_text(0.00001) == "1e-05" && jq_text(0.0001) == "0.0001" && jq_text(1.5e-10) == "1.5e-10"
+    assert left_over(-6002641123336847425.0, 828850.0) == -388660.0
+    assert left_over(5.5, 2.0) == 1.5 && left_over(-7.0, 3.0) == -1.0 && left_over(1.0, 3.0) == 1.0 && left_over(6.0, 3.0) == 0.0
 }
 
 test "numbers as sort -n sees them" {

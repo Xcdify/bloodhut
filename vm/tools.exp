@@ -7,15 +7,13 @@ expect "mitosis# "
 cmd "export DEBIAN_FRONTEND=noninteractive PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 cmd "for s in bookworm bookworm-updates; do echo \"deb http://deb.debian.org/debian \$s main\"; done > /etc/apt/sources.list"
 cmd "echo 'deb http://deb.debian.org/debian-security bookworm-security main' >> /etc/apt/sources.list"
-cmd "(apt-get -o Acquire::Retries=3 update -qq && apt-get -o Acquire::Retries=3 -o Dpkg::Use-Pty=0 install -y -qq --no-install-recommends $tools) > /tmp/apt.log 2>&1 || (tail -20 /tmp/apt.log; false)"
-cmd "curl -fsSLo /tmp/node.tar.xz https://nodejs.org/dist/$env(NODE)/node-$env(NODE)-linux-arm64.tar.xz && echo '$env(NODESUM)  /tmp/node.tar.xz' | sha256sum -c -"
+cmd "(apt-get -o Acquire::Retries=8 update -qq && apt-get -o Acquire::Retries=8 -o Dpkg::Use-Pty=0 install -y -qq --no-install-recommends $tools) > /tmp/apt.log 2>&1 || (tail -20 /tmp/apt.log; false)"
+cmd "curl --retry 5 --retry-all-errors -fsSLo /tmp/node.tar.xz https://nodejs.org/dist/$env(NODE)/node-$env(NODE)-linux-arm64.tar.xz && echo '$env(NODESUM)  /tmp/node.tar.xz' | sha256sum -c -"
 cmd "tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 && rm -f /usr/local/*.md /usr/local/LICENSE"
 # In a machine that is thrown away, pip may install beside Debian's own packages.
 cmd "printf '\[global\]\\nbreak-system-packages = true\\nroot-user-action = ignore\\n' > /etc/pip.conf"
-# Tells the front door in which folder a command ended. Bash reads this before `bash -c`, because BASH_ENV names it.
-cmd "printf 'unset BASH_ENV\\ntrap '\"'\"'printf \"\\\\036%%s\\\\036\" \"\$PWD\" >&2'\"'\"' EXIT\\n' > /etc/hut.sh && cat /etc/hut.sh"
 # Docker needs drivers that belong to this very kernel. Alpine keeps them in one archive.
-cmd "curl -fsSLo /tmp/drivers https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/netboot-3.25.1/modloop-virt && echo '$env(DRIVERSUM)  /tmp/drivers' | sha256sum -c -"
+cmd "curl --retry 5 --retry-all-errors -fsSLo /tmp/drivers https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/netboot-3.25.1/modloop-virt && echo '$env(DRIVERSUM)  /tmp/drivers' | sha256sum -c -"
 cmd "unsquashfs -q -n -d /tmp/m /tmp/drivers > /dev/null && mkdir -p /lib/modules && cp -r /tmp/m/modules/\$(uname -r) /lib/modules/ && depmod 2> /dev/null; modinfo overlay | head -1"
 # The network card of these machines takes large packets, and Docker has to know that, or big answers get lost.
 cmd "mkdir -p /etc/docker && echo '{\"mtu\": 16384}' > /etc/docker/daemon.json && cat /etc/docker/daemon.json"

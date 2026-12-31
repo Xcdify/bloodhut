@@ -2788,7 +2788,8 @@ priv fn jq_eval_call(name: str, args: Vec<JqExpr>, input: JVal, env: Map<str, JV
             JVal.Num { .. } => .Ok([input.clone()])
             JVal.Str { text } => {
                 match parse_f64_strict(text.trim()) {
-                    .Some(n) => .Ok([JVal.Num { val: n, raw: text.trim() }])
+                    // For Bloodhut: jq writes the number, and not the text it came from.
+                    .Some(n) => .Ok([jval_num(n)])
                     .None => .Err("jq: error: string (\"$text\") cannot be parsed as a number")
                 }
             }

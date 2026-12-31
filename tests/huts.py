@@ -20,7 +20,7 @@ def eq(a, b):
 @test
 def _():
     "the machine server can break: huts live on, and new ones come"
-    h = new(only='linux'); run(h, 'echo kept > /tmp/k; sleep 300 > /dev/null 2>&1 &'); server = [int(p) for p in subprocess.check_output(['pgrep', '-f', 'mitosis serve machines']).split() if b'bloodhut' in subprocess.check_output(['ps', '-o', 'command=', '-p', subprocess.check_output(['ps', '-o', 'ppid=', '-p', p]).strip()])]
+    h = new(only='linux'); run(h, 'echo kept > /tmp/k; sleep 300 > /dev/null 2>&1 &'); front = subprocess.check_output(['lsof', '-ti', f'tcp:{PORT}', '-sTCP:LISTEN']).split()[0]; server = [int(p) for p in subprocess.check_output(['pgrep', '-P', front, '-f', 'mitosis serve machines']).split()]
     eq(len(server), 1); os.kill(server[0], signal.SIGKILL); time.sleep(1.5)
     eq(run(h, 'cat /tmp/k; pgrep -c sleep')['out'], 'kept\n1\n'); k = new(only='linux'); eq(run(k, 'uname')['out'], 'Linux\n'); end(k); end(h)
 @test
