@@ -1,0 +1,188 @@
+namespace bloodhut
+
+pub const VERSION: str = "0.1.0"
+
+const HELP: str = "Bloodhut gives agents small Linux machines. They start as a simulated shell, and become real Linux when they have to.
+
+  bloodhut                start, and open the page it names
+  --port N                another port than 7474
+  --data DIR              another folder than ~/.bloodhut
+  --linux DIR             where vm/setup.sh put the kernel and the disk
+  --warm N                how many machines wait for a hut, 4 if you leave it out
+  --sleep-after SECONDS   save a Linux hut that nobody uses, and let go of its memory. 300 if you leave it out
+  --version
+"
+
+/// So many visitors at the same time.
+priv const DOORS: u64 = 200
+
+priv struct Options {
+    port: u64 = 7474
+    data: str = ""
+    linux: str = ""
+    warm: u64 = 4
+    sleep_after: u64 = 300
+    verb: str = ""
+}
+
+priv struct Usage { why: str }
+
+priv fn read_options(args: Vec<str>) -> Options fails { Usage } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--help" || a == "--version" {
+            o.verb = a[2..].clone()
+            return o
+        }
+        let v = args.get_cloned(i) ?? fail Usage { why: "$a needs a value" }
+        i += 1
+        match a {
+            "--data" => o.data = v
+            "--linux" => o.linux = v
+            "--port" | "--warm" | "--sleep-after" => {
+                let n = std.num.parse_u64(v) ?? fail Usage { why: "$a needs a number, and got $v" }
+                if a == "--port" { o.port = n } else if a == "--warm" { o.warm = n } else { o.sleep_after = n }
+            }
+            _ => fail Usage { why: "There is no option $a" }
+        }
+    }
+    if o.port == 0 || o.port > 65_535 { fail Usage { why: "A port is a number from 1 to 65535" } }
+    if o.warm > 60 { fail Usage { why: "A Mac holds about 120 machines, so let at most 60 wait" } }
+    o
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Signals.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        try {
+            let o = read_options(std.os.args())?
+            match o.verb {
+                "help" => std.sys.Stdio.write_out(HELP)?
+                "version" => std.sys.Stdio.write_out("bloodhut $VERSION\n")?
+                _ => serve(o)?
+            }
+            0
+        } catch {
+            Usage { why } => complain("$why. Run bloodhut --help to see what there is.")
+            Trouble { why } => complain(why)
+            std.sys.IoError { path, kind } => complain("$path: ${std.text.show(kind)}")
+        }
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+priv fn serve(o: Options) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Trouble } {
+    let me = std.path.parent(std.sys.Process.self_path()?) ?? "."
+    let kit = if o.linux.len() > 0 { o.linux.clone() } else { "$me/vm/out" }
+    let data = if o.data.len() > 0 { o.data.clone() } else { "${std.sys.Env.var("HOME") ?? "."}/.bloodhut" }
+    for f in ["mitosis", "vmlinuz", "initrd.gz", "debian.disk"] { if !std.sys.Fs.exists("$kit/$f")? { fail trouble("$kit/$f isn't there. Run vm/setup.sh first.") } }
+    // A socket can't have a longer name than this.
+    if data.len() > 85 { fail trouble("The name of the folder $data is too long. Choose a shorter one with --data.") }
+    std.sys.Fs.make_dir_all(data)?
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: o.port.to_u16() }, std.sys.ListenOptions { backlog: 512 }) ?? fail trouble("Something else is using port ${o.port}. Choose another one with --port.")
+    defer std.sys.Net.close_quiet(move listener)
+    // The machine server makes a process for every machine. Those outlive it, so they are ended one by one when we stop.
+    let cmd = std.sys.Command { cwd: data.clone(), args: ["serve", "machines", "$kit/vmlinuz", "$kit/initrd.gz", "--disk", "$kit/debian.disk", "--cpus", "1"], stdout: .File { path: "$data/machines.log" }, stderr: .File { path: "$data/machines.log" }, ..std.sys.command("$kit/mitosis") }
+    let server = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: "$data/machines.log" }, stderr: .File { path: "$data/machines.log" }, ..std.sys.SpawnOptions.piped() })?
+    defer std.sys.IoChild.abort(move server)
+    provide { Where.At("$data/machines/api.sock") } {
+        let tries: u64 = 0
+        while !linux().ready() {
+            tries += 1
+            if tries > 1000 || (std.sys.IoChild.try_wait(mut server) ?? .None) is .Some(_) { fail trouble("The machine server didn't start. See $data/machines.log.") }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        for m in linux().machines()? { let _ = try linux().end(m) }
+        for s in linux().snapshots()? { if s.starts_with("hut-") { let _ = try linux().forget(s) } }
+        if !linux().has_snapshot(BASE) {
+            say("Preparing the machine that all others are a copy of. This happens once …")
+            prepare()?
+        }
+        provide { Shells.Crew("$me/bloodhut-quick", 8), Yard.Here } {
+            let stop = std.sync.Atomic.new<bool>(false)
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            scope {
+                let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                crew.push_linear(fork { keep_warm(o.warm, stop) })
+                crew.push_linear(fork { look_after(o.sleep_after, stop) })
+                // The same for the simulated shells.
+            for i in 0..Shells.count() {
+                let _ = try Shells.ask(i, bloodhut.wire.NEW, 0, [std.bytes.of_str("/work")])
+                let _ = try Shells.ask(i, bloodhut.wire.RUN, 0, [std.bytes.of_str("mkdir -p a; echo hi > a/b; cat a/b | grep -c h | sed s/1/2/ | sort | wc -l; ls; rm -r a"), std.bytes.of_str("0")])
+                let _ = try Shells.ask(i, bloodhut.wire.DROP, 0, [])
+            }
+            for _ in 0..DOORS { crew.push_linear(fork { hold_door(listener, stop) }) }
+                say("Bloodhut $VERSION is open: http://localhost:${o.port}")
+                let _: Option<std.sys.Signal> = std.sys.Signals.wait(signals, .None) ?? .None
+                stop.store(true, .Relaxed)
+                // Doors wait for visitors and don't hear that we stop, so the machines are ended here and then the program is.
+                for h in Yard.all() { let _ = try end_hut(h.id) }
+                for m in linux().machines() ?? [] { let _ = try linux().end(m) }
+                for s in Yard.discarded() { let _ = try linux().forget(s) }
+                say("Closed.")
+                std.sys.Process.kill(std.sys.IoChild.pid(server).to_u64(), 15) ?? ()
+                std.sys.Process.exit(0)
+                crew.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+            }
+        }
+    }
+}
+
+/// Boots Linux once, starts the programs that people use so that they are in memory, and saves it like that.
+priv fn prepare() needs { Where, std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let made = linux().make("base", 1, true, 2048)?
+    let m = made.get_cloned(0) ?? fail trouble("Linux didn't boot. See machines.log.")
+    let warm = "hostname hut; mkdir -p /work && cd /work && python3 -c 'import json, re, os, sys, subprocess, urllib.request' && node -e 'require(\"fs\"); require(\"http\")' && git --version && npm --version && gcc --version && rg --version && jq --version && curl --version && ls -la / && rm -rf /tmp/* /root/.npm && sync"
+    let env = [e.clone() for e in HOME.to_vec()]
+    let r = linux().run(m, ["bash", "-c", warm], env, "/", "", 120_000)?
+    if r.exit_code != 0 { fail trouble("Preparing the machine failed: ${r.stderr}") }
+    linux().save(m, BASE)?
+    linux().end(m)?
+}
+
+/// Makes sure that a machine is ready before anybody asks for one.
+priv fn keep_warm(most: u64, stop: std.sync.Atomic<bool>) needs { Yard, Where, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    while !stop.load(.Relaxed) {
+        if Yard.warm() >= most {
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        let r = try linux().make(BASE, 1, true, 0)
+        match r {
+            .Ok(made) => for m in made {
+                // Linux reads its memory from the snapshot when it needs it. What every command needs can be there already.
+                let _ = try linux().run(m, ["bash", "-c", "cd /work && tar --version | grep -c tar; ls"], HOME.to_vec(), "/", "", 10_000)
+                Yard.add_warm(m)
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(500))
+        }
+    }
+}
+
+/// Puts huts to sleep that nobody uses, and deletes snapshots that nobody needs.
+priv fn look_after(sleep_after: u64, stop: std.sync.Atomic<bool>) needs { Yard, Where, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    while !stop.load(.Relaxed) {
+        std.sys.Clock.sleep(std.time.millis(250))
+        for s in Yard.discarded() { let _ = try linux().forget(s) }
+        let now = std.sys.Clock.now() / 1_000_000
+        for h in Yard.all() {
+            if h.place is .Linux { .. } && sleep_after > 0 && now > h.used + sleep_after * 1000 { let _: Option<Hut> = try sleep_hut(h.id) }
+        }
+    }
+}
+
+test "options" {
+    let o = read_options(["--port", "80", "--warm", "2"])?
+    assert o.port == 80 && o.warm == 2 && o.sleep_after == 300
+    let bad = try read_options(["--port", "many"])
+    assert bad is .Err(u) && u.why == "--port needs a number, and got many"
+}

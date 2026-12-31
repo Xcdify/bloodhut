@@ -1,0 +1,610 @@
+namespace bloodkit
+
+// Added for Bloodhut, not part of bloodkit.
+//
+// A simulated shell is only useful if you can trust its answers. In strict mode it answers when real Linux would say the
+// same. If it isn't sure it leaves: what the run did is undone, and real Linux does the whole run instead. This file
+// decides when to leave. A run touches nothing but the hut's own files in memory, so undoing it is always possible.
+
+/// The folders that the simulation knows. All others are Linux's own.
+priv const ROOMS: [str; 2] = ["/work", "/tmp"]
+
+/// What has to be put back when a run is undone, beside what was in the files.
+pub struct Before {
+    dirs: Set<str>
+    symlinks: Map<str, str>
+    dir_children: Map<str, Set<str>>
+}
+
+/// This run has to happen in real Linux. The first reason is the one that counts.
+pub fn Vfs.leave(mut v: Vfs, why: str) {
+    if v.strict && v.leaving is .None { v.leaving = .Some(why.clone()) }
+}
+
+pub fn Vfs.begin_run(mut v: Vfs, now: i64) {
+    v.begin_journal()
+    v.before = .None
+    v.times_before.clear()
+    v.leaving = .None
+    v.complained = false
+    v.last_guard_error = .None
+    v.clock = now
+}
+
+pub fn Vfs.keep_run(mut v: Vfs) {
+    v.journal_active = false
+    v.journal_before.clear()
+    v.journal_touched.clear()
+    v.before = .None
+    v.times_before.clear()
+}
+
+/// Puts everything back as it was when the run began.
+pub fn Vfs.undo_run(mut v: Vfs) {
+    v.journal_active = false
+    let before = std.mem.replace(mut v.before, .None)
+    match move before {
+        .Some(b) => {
+            v.dirs = b.dirs
+            v.symlinks = b.symlinks
+            v.dir_children = b.dir_children
+        }
+        .None => {}
+    }
+    let touched = std.mem.replace(mut v.journal_touched, [])
+    let old = std.mem.replace(mut v.journal_before, Map.new<str, Option<Vec<u8>>>())
+    for path in touched {
+        let was: Option<Vec<u8>> = old.lookup(path) ?? .None
+        match move was {
+            .Some(bytes) => {
+                v.note_text(path, bytes)
+                v.files.insert(path.clone(), bytes)
+                v.index_add_child(path)
+            }
+            .None => {
+                let _ = v.files.remove(path)
+                v.index_remove_child(path)
+            }
+        }
+    }
+    let total: u64 = 0
+    for k in v.files.keys_view() { total += if v.files.get_view(k) is .Some(f) { f.len() } else { 0 } }
+    v.total_bytes = total
+    let times = std.mem.replace(mut v.times_before, [])
+    let i = times.len()
+    while i > 0 {
+        i -= 1
+        match times[i].1 {
+            .Some(t) => v.times.insert(times[i].0.clone(), t)
+            .None => { let _ = v.times.remove(times[i].0) }
+        }
+    }
+}
+
+/// Before folders or links change, so that they can be put back.
+fn Vfs.keep_before(mut v: Vfs) {
+    if v.strict && v.journal_active && v.before is .None {
+        v.before = .Some(Before { dirs: v.dirs.clone(), symlinks: v.symlinks.clone(), dir_children: v.dir_children.clone() })
+    }
+}
+
+/// Notes when this file, folder or link changed.
+fn Vfs.stamp(mut v: Vfs, path: str) {
+    if !v.strict { return }
+    if v.journal_active { v.times_before.push((path.clone(), v.times.lookup(path))) }
+    v.times.insert(path.clone(), v.clock)
+}
+
+/// Keeps a list of the files that aren't plain text, because the simulated tools only know text.
+fn Vfs.note_text(mut v: Vfs, path: str, data: [u8]) {
+    if !v.strict { return }
+    if is_ascii(data) { let _ = v.wide.remove(path) } else { let _ = v.wide.insert(path.clone()) }
+    let text: Option<()> = try std.bytes.validate_utf8(data)
+    if text is .None || std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { let _ = v.odd.insert(path.clone()) } else { let _ = v.odd.remove(path) }
+}
+
+/// Does this file, or a file somewhere in this folder, hold something else than text?
+fn Vfs.is_odd(v: Vfs, path: str) -> bool { v.has_some(v.odd, path) }
+
+/// The same for letters outside ASCII.
+fn Vfs.is_wide(v: Vfs, path: str) -> bool { v.has_some(v.wide, path) }
+
+fn Vfs.has_some(v: Vfs, set: Set<str>, path: str) -> bool {
+    if set.is_empty() { return false }
+    let real = vfs_resolve_follow_opt(v, path) ?? path.clone()
+    if set.contains(real) { return true }
+    for o in set.items_view() { if o.starts_with("$real/") { return true } }
+    false
+}
+
+/// A path that isn't in the hut's own folders.
+pub fn outside(cwd: str, path: str) -> bool {
+    let p = normalize_path(cwd, path)
+    if p == "/dev/null" { return false }
+    for room in ROOMS { if p == room || p.starts_with("$room/") { return false } }
+    true
+}
+
+/// What the simulation knows about a command. It leaves for every option that isn't named here.
+priv struct Known {
+    /// Options of one letter, without and with a value.
+    flags: str = ""
+    values: str = ""
+    /// Options of a word, with a space around each.
+    long: str = " "
+    /// How many operands are text, such as a pattern, before the files begin.
+    text: u64 = 0
+    /// No operand is a file.
+    words: bool = false
+    /// Takes a number as an option, as in `head -5`.
+    numbers: bool = false
+    /// Works on characters, and is only sure about ASCII.
+    ascii: bool = false
+    /// The options end at the first operand.
+    stops: bool = false
+}
+
+priv fn known(name: str) -> Option<Known> {
+    match name {
+        "true" | "false" | ":" | "exit" | "return" | "break" | "continue" | "shift" | "let" | "echo" | "printf" | "test" | "[" | "set" | "shopt" | "getopts" | "find" | "seq" => .Some(Known { words: true })
+        "cd" | "touch" | "tac" | "rmdir" | "sha256sum" | "md5sum" | "sha1sum" => .Some(Known {})
+        "pwd" | "dirname" => .Some(Known { words: true })
+        "unset" => .Some(Known { flags: "vf", words: true })
+        "read" => .Some(Known { flags: "r", values: "a", words: true })
+        "mapfile" | "readarray" => .Some(Known { flags: "t", words: true })
+        "cat" => .Some(Known { flags: "nbs" })
+        "head" | "tail" => .Some(Known { flags: "q", values: "nc", numbers: true })
+        "wc" => .Some(Known { flags: "lwc" })
+        "sort" => .Some(Known { flags: "nrufbVs", values: "kt", ascii: true })
+        "uniq" => .Some(Known { flags: "cdu" })
+        "cut" => .Some(Known { flags: "s", values: "dfcb", ascii: true })
+        "tr" => .Some(Known { flags: "dscC", words: true, ascii: true })
+        "grep" | "egrep" | "fgrep" => .Some(Known { flags: "nrRilvcoEFwxhHqs", values: "eABCm", long: " --include --exclude --exclude-dir --color ", text: 1 })
+        "sed" => .Some(Known { flags: "nEr", values: "e", text: 1 })
+        "awk" | "gawk" => .Some(Known { values: "Fv", text: 1, ascii: true, stops: true })
+        "jq" => .Some(Known { flags: "rcnesSj", text: 1 })
+        "ls" => .Some(Known { flags: "1aARdpr" })
+        "mkdir" => .Some(Known { flags: "p" })
+        "rm" => .Some(Known { flags: "rRf" })
+        "cp" => .Some(Known { flags: "rRf" })
+        "mv" => .Some(Known { flags: "f" })
+        "ln" => .Some(Known { flags: "sf" })
+        "basename" => .Some(Known { flags: "a", values: "s", words: true })
+        "realpath" => .Some(Known {})
+        "readlink" => .Some(Known { flags: "f" })
+        "tee" => .Some(Known { flags: "a" })
+        "xargs" => .Some(Known { flags: "0r", values: "nIL", words: true, stops: true })
+        "diff" => .Some(Known { flags: "qr" })
+        "paste" => .Some(Known { flags: "s", values: "d" })
+        "rev" => .Some(Known { ascii: true })
+        "nl" => .Some(Known { values: "b" })
+        "base64" => .Some(Known { flags: "d", values: "w" })
+        _ => .None
+    }
+}
+
+fn one_of(x: str, set: [str]) -> bool {
+    for s in set { if s == x { return true } }
+    false
+}
+
+priv fn has(set: str, c: u8) -> bool {
+    for i in 0..set.len() { if set.byte(i) == c { return true } }
+    false
+}
+
+priv fn only_digits(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    for c in s { if c < '0' || c > '9' { return false } }
+    true
+}
+
+priv fn is_ascii(s: [u8]) -> bool {
+    for c in s { if c >= 128 { return false } }
+    true
+}
+
+/// Text that names one of Linux's own folders, in a program for sed or awk.
+priv fn names_linux(s: str) -> bool {
+    for dir in ["/etc/", "/usr/", "/proc/", "/var/", "/bin/", "/home/", "/root", "/dev/", "/sys/", "/opt/", "/lib", "/run/"] {
+        if s.contains(dir) { return true }
+    }
+    false
+}
+
+/// Why this command has to run in real Linux, or nothing if the simulation would say the same.
+fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> Option<str> {
+    let .Some(k) = known(name) else { return .Some(name.clone()) }
+    match name {
+        "echo" => if echo_unsure(args) { return .Some("echo -e with rare codes") }
+        "printf" => if printf_unsure(args) { return .Some("printf with rare codes") }
+        "test" | "[" => { if st.test_unsure(args) is .Some(why) { return .Some(why) } }
+        "find" => { if st.find_unsure(args) is .Some(why) { return .Some(why) } }
+        "set" => { if set_unsure(args) is .Some(why) { return .Some(why) } }
+        "shopt" => {
+            for a in args { if !one_of(a, ["-s", "-u", "nullglob", "globstar", "dotglob", "nocasematch"]) { return .Some("shopt $a") } }
+            if args.len() < 2 { return .Some("shopt") }
+        }
+        "seq" => {
+            for a in args {
+                let n: [u8] = a
+                if !only_digits(if n.len() > 1 && n[0] == '-' { n[1..] } else { n }) || n.len() > 9 { return .Some("seq $a") }
+            }
+        }
+        "cd" => if args.len() == 1 && args[0] == "-" { return .None }
+        // Two different programs can describe the same difference in different ways.
+        "diff" => if !one_of("-q", args) && !one_of("-rq", args) && !one_of("-qr", args) { return .Some("diff") }
+        "tr" => {
+            let n: u64 = 0
+            let one = false
+            for a in args { if a.len() > 1 && a.starts_with("-") { one = one || a.contains("d") && !a.contains("s") } else { n += 1 } }
+            if n > (if one { 1 } else { 2 }) { return .Some("tr with too many words") }
+        }
+        // What it prints for a match of nothing.
+        "grep" | "egrep" => {
+            let only = false
+            let empty = false
+            for a in args {
+                if a.starts_with("-") && !a.starts_with("--") && a.contains("o") { only = true } else if a.contains("*") || a.contains("?") || a.contains("{") { empty = true }
+            }
+            if only && empty { return .Some("grep -o that can match nothing") }
+        }
+        "cp" | "mv" => if st.onto_itself(args) { return .Some("$name onto itself") }
+        "xargs" => {
+            // Without -0, quotes in the input mean something.
+            let zero = false
+            for a in args {
+                if !a.starts_with("-") { break }
+                if a == "-0" || a == "-0r" || a == "-r0" { zero = true }
+            }
+            if !zero && (stdin.contains("'") || stdin.contains("\"") || stdin.contains("\\")) { return .Some("xargs with quotes") }
+        }
+        "awk" | "gawk" | "sed" | "jq" => { if program_unsure(name, args) is .Some(why) { return .Some(why) } }
+        _ => {}
+    }
+    if one_of(name, ["true", "false", ":", "echo", "printf", "test", "[", "find", "set", "shopt", "seq"]) { return .None }
+    let texts = k.text
+    let options = true
+    let files: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if options && a == "--" {
+            options = false
+            continue
+        }
+        if options && a.len() > 1 && a.byte(0) == '-' {
+            if k.numbers && only_digits(a[1..]) { continue }
+            if a.byte(1) == '-' {
+                let word = a.split("=")[0].clone()
+                if !k.long.contains(" $word ") || !a.contains("=") { return .Some("$name $a") }
+                continue
+            }
+            // `sed -i` takes a suffix, but only when it's part of the same word.
+            if name == "sed" && a == "-i" { continue }
+            let j: u64 = 1
+            while j < a.len() {
+                let c = a.byte(j)
+                j += 1
+                if has(k.flags, c) { continue }
+                if !has(k.values, c) { return .Some("$name ${a[..j]}") }
+                if j == a.len() { i += 1 }
+                if c == 'e' { texts = 0 }
+                break
+            }
+            continue
+        }
+        if k.stops && texts == 0 { options = false }
+        if texts > 0 {
+            texts -= 1
+            continue
+        }
+        // The rest of an xargs line is a command, and that is looked at when it runs.
+        if name == "xargs" { break }
+        if k.words { continue }
+        if a == "-" { continue }
+        if name == "awk" && a.contains("=") { continue }
+        files += 1
+        if outside(st.cwd, a) { return .Some(a) }
+        let path = normalize_path(st.cwd, a)
+        if name == "ln" && a.contains("..") { return .Some("a link that goes up") }
+        if one_of(name, ["cd", "touch", "mkdir", "rmdir", "rm", "ls", "mv", "cp", "realpath", "readlink", "ln", "sha256sum", "md5sum", "sha1sum"]) { continue }
+        if st.vfs.is_odd(path) { return .Some("a file that isn't text") }
+        if k.ascii && st.vfs.read_bytes_view(path) is .Some(f) && !is_ascii(f.view_of()) { return .Some("letters outside ASCII") }
+    }
+    if (name == "grep" || name == "egrep" || name == "sed") && looks_at_letters(name, args) {
+        if !is_ascii(stdin) || files == 0 && !st.vfs.wide.is_empty() { return .Some("letters outside ASCII") }
+        for a in args { if !is_ascii(a) || st.vfs.is_wide(normalize_path(st.cwd, a)) { return .Some("letters outside ASCII") } }
+    }
+    if name == "nl" && files > 1 { return .Some("nl with two files") }
+    if name == "uniq" && files > 1 { return .Some("uniq with two files") }
+    if name == "sed" && sed_open_end(st, args, stdin) { return .Some("sed at the end of a file without a new line") }
+    if files == 0 && name == "grep" && !st.vfs.odd.is_empty() { return .Some("a file that isn't text") }
+    if k.ascii {
+        if !is_ascii(stdin) { return .Some("letters outside ASCII") }
+        for a in args { if !is_ascii(a) { return .Some("letters outside ASCII") } }
+    }
+    .None
+}
+
+/// Would cp or mv put something in its own place, or in itself?
+fn ShellState.onto_itself(st: ShellState, args: Vec<str>) -> bool {
+    let paths = [normalize_path(st.cwd, a) for a in args if !a.starts_with("-")]
+    if paths.len() < 2 { return false }
+    let to = paths[paths.len() - 1].clone()
+    let real = st.vfs.resolve_symlinks(to) ?? return true
+    for i in 0..paths.len() - 1 {
+        let from = st.vfs.resolve_symlinks(paths[i]) ?? return true
+        if from == real || real.starts_with("$from/") || st.vfs.is_dir(to) && "$real/${base_name(paths[i])}" == from { return true }
+    }
+    false
+}
+
+/// Does the input of sed end in the middle of a line? What then happens to that end depends on the command.
+fn sed_open_end(st: ShellState, args: Vec<str>, stdin: str) -> bool {
+    if stdin.len() > 0 && !stdin.ends_with("\n") { return true }
+    for a in args { if st.vfs.read_bytes_view(normalize_path(st.cwd, a)) is .Some(f) && f.len() > 0 && f[f.len() - 1] != '\n' { return true } }
+    false
+}
+
+/// Does a program for grep or sed look at single characters? For letters outside ASCII that is more than bytes.
+priv fn looks_at_letters(name: str, args: Vec<str>) -> bool {
+    for a in args {
+        if a.starts_with("-") && a.len() < 6 && (a.contains("i") || a.contains("w") || a.contains("o")) && a != "-i" { return true }
+        if a == "-i" && name != "sed" { return true }
+        if a.contains("[") || a.contains("\\") || a.contains(".") && name == "sed" && a.contains("s") || a.contains("y/") || a.contains("?") || a.contains("*") || a.contains("{") { return true }
+    }
+    false
+}
+
+/// With -e, only a few codes are known.
+priv fn echo_unsure(args: Vec<str>) -> bool {
+    let e = false
+    let n: u64 = 0
+    for a in args {
+        if !e && (a == "-n" || a == "-e" || a == "-ne" || a == "-en" || a == "-E") {
+            if a.contains("e") { e = true }
+            continue
+        }
+        if !e { return false }
+        for i in 0..a.len() {
+            if n % 2 == 1 {
+                if !has("ntr\\", a.byte(i)) { return true }
+                n = 0
+            } else if a.byte(i) == '\\' { n = 1 }
+        }
+        n = 0
+    }
+    false
+}
+
+priv fn printf_unsure(args: Vec<str>) -> bool {
+    if args.is_empty() { return true }
+    let f = if args[0] == "-v" { if args.len() < 3 { return true } else { args[2].clone() } } else { args[0].clone() }
+    if f.starts_with("-") { return true }
+    let i: u64 = 0
+    while i < f.len() {
+        let c = f.byte(i)
+        i += 1
+        if c == '\\' {
+            if i == f.len() || !has("nt\\\"r", f.byte(i)) { return true }
+            i += 1
+        } else if c == '%' {
+            while i < f.len() && has("-0123456789.+ ", f.byte(i)) { i += 1 }
+            if i == f.len() || !has("sdixXoc%f", f.byte(i)) { return true }
+            i += 1
+        }
+    }
+    // Widths count bytes for bash, and characters for others.
+    for a in args { if !is_ascii(a) && f != "%s" && f != "%s\\n" && f != "%s\n" { return true } }
+    false
+}
+
+fn ShellState.test_unsure(st: ShellState, args: Vec<str>) -> Option<str> {
+    for i in 0..args.len() {
+        let a: view str = args[i]
+        if a.len() != 2 && a.len() != 3 || a.byte(0) != '-' { continue }
+        if one_of(a, ["-nt", "-ot", "-ef"]) { return .Some("test $a") }
+        if a.len() == 2 && has("txOGNkugpSbc", a.byte(1)) { return .Some("test $a") }
+        if a.len() == 2 && has("efdsrwLh", a.byte(1)) && i + 1 < args.len() && args[i + 1] != "]" && outside(st.cwd, args[i + 1]) { return .Some(args[i + 1].clone()) }
+    }
+    .None
+}
+
+fn ShellState.find_unsure(st: ShellState, args: Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    let started = false
+    while i < args.len() {
+        let a: view str = args[i]
+        i += 1
+        if !started && !a.starts_with("-") && a != "!" && a != "(" {
+            if outside(st.cwd, a) { return .Some(a.to_owned()) }
+            continue
+        }
+        started = true
+        match a {
+            "!" | "-not" | "-o" | "-or" | "-a" | "-and" | "(" | ")" | "-print" | "-delete" | "-empty" => {}
+            "-name" | "-iname" | "-path" | "-maxdepth" | "-mindepth" => i += 1
+            "-type" => {
+                if i < args.len() && !one_of(args[i], ["f", "d", "l"]) { return .Some("find -type ${args[i]}") }
+                i += 1
+            }
+            "-exec" => {
+                while i < args.len() && args[i] != ";" && args[i] != "+" { i += 1 }
+                i += 1
+            }
+            _ => return .Some("find $a")
+        }
+    }
+    .None
+}
+
+priv fn set_unsure(args: Vec<str>) -> Option<str> {
+    if args.is_empty() { return .Some("set") }
+    let i: u64 = 0
+    while i < args.len() {
+        let a: view str = args[i]
+        i += 1
+        if a == "--" || !a.starts_with("-") && !a.starts_with("+") { return .None }
+        for j in 1..a.len() {
+            let c = a.byte(j)
+            if c == 'o' {
+                if i >= args.len() || !one_of(args[i], ["pipefail", "errexit", "nounset", "noglob"]) { return .Some("set $a") }
+                i += 1
+            } else if !has("euf", c) { return .Some("set $a") }
+        }
+    }
+    .None
+}
+
+/// Programs for awk, sed and jq can do things outside the simulation, or in an order that only the real tool knows.
+priv fn program_unsure(name: str, args: Vec<str>) -> Option<str> {
+    for a in args {
+        if names_linux(a) { return .Some("$name with a path of Linux") }
+        if name == "sed" {
+            if refers_to_nothing(a, args) { return .Some("sed with a group that isn't there") }
+            continue
+        }
+        let odd: [str; 21] = if name == "jq" {
+            ["now", "env", "ENV", "date", "time", "input", "debug", "stderr", "halt", "getpath", "limit", "splits", "ascii", "@", "test", "match", "capture", "sub(", "scan", "tojson", "walk"]
+        } else {
+            ["getline", "system", "rand", "time", "ENVIRON", "PROCINFO", "close", "fflush", " in ", "|&", "FPAT", "FIELDWIDTHS", "RS", "printf >", "asort", "gensub", "strtonum", "@", "/inet", "IGNORECASE", "delete"]
+        }
+        for w in odd { if a.contains(w) { return .Some("$name with $w") } }
+        if name != "jq" && awk_writes(a) { return .Some("$name that writes a file") }
+    }
+    .None
+}
+
+/// Does a sed program use \\1 without a group?
+fn refers_to_nothing(p: str, args: Vec<str>) -> bool {
+    let most: u64 = 0
+    let groups: u64 = 0
+    let plain = true
+    for a in args { if a == "-E" || a == "-r" || a.len() > 2 && a.starts_with("-n") && (a.contains("E") || a.contains("r")) { plain = false } }
+    let i: u64 = 0
+    while i < p.len() {
+        let c = p.byte(i)
+        if c == '\\' && i + 1 < p.len() {
+            let d = p.byte(i + 1)
+            if d >= '1' && d <= '9' { most = std.num.max(most, (d - '0').to_u64()) }
+            if d == '(' && plain { groups += 1 }
+            i += 1
+        } else if c == '(' && !plain { groups += 1 }
+        i += 1
+    }
+    most > groups
+}
+
+/// Does an awk program send what it prints to a file or a program?
+priv fn awk_writes(p: str) -> bool {
+    let quoted = false
+    let printing = false
+    let deep: i64 = 0
+    let i: u64 = 0
+    while i < p.len() {
+        let c = p.byte(i)
+        if quoted {
+            if c == '\\' { i += 1 } else if c == '"' { quoted = false }
+        } else if c == '"' { quoted = true } else if c == ';' || c == '}' || c == '\n' { printing = false } else if c == '(' { deep += 1 } else if c == ')' { deep -= 1 } else if p[i..].starts_with("print") { printing = true } else if printing && deep == 0 && c == '>' { return true } else if c == '|' {
+            if i + 1 < p.len() && p.byte(i + 1) == '|' { i += 1 } else { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// `local`, `declare`, `typeset` and `export`, which get their arguments in another way.
+priv fn decl_unsure(name: str, args: Vec<CmdArg>) -> Option<str> {
+    if args.is_empty() { return .Some(name.clone()) }
+    for a in args {
+        if a is CmdArg.WordArg { word } && unquoted_literal_text(word) is .Some(s) && s.starts_with("-") {
+            for i in 1..s.len() { if !has(if name == "export" { "" } else { "aAi" }, s.byte(i)) { return .Some("$name $s") } }
+        }
+    }
+    .None
+}
+
+/// Variables that bash fills in by itself. The simulation doesn't have them.
+priv fn bash_own(name: str) -> bool {
+    if name.starts_with("BASH") || name.starts_with("EPOCH") || name.starts_with("COMP_") || name.starts_with("HIST") { return true }
+    one_of(name, ["RANDOM", "SRANDOM", "SECONDS", "LINENO", "PPID", "UID", "EUID", "GROUPS", "HOSTNAME", "HOSTTYPE", "OSTYPE", "MACHTYPE", "SHLVL", "SHELLOPTS", "DIRSTACK", "FUNCNAME", "PIPESTATUS", "COLUMNS", "LINES", "TERM", "PS4", "_", "$", "!", "-"])
+}
+
+/// In a pipe all commands run at once. If one lists files and a later one makes a file, the new file can be in the list.
+fn pipe_races(cmds: Vec<Command>) -> bool {
+    let lists = false
+    for c in cmds {
+        let writes = false
+        let looks = true
+        if c is Command.Simple { cmd } {
+            looks = false
+            for r in cmd.redirs {
+                let target: Option<Word> = match r {
+                    RedirKind.Out { target } | RedirKind.Append { target } | RedirKind.BothOut { target } | RedirKind.BothAppend { target } => .Some(target.clone())
+                    _ => .None
+                }
+                if target is .Some(t) && unquoted_literal_text(t) != .Some("/dev/null") { writes = true }
+            }
+            for i in 0..cmd.args.len() {
+                if cmd.args[i] is CmdArg.WordArg { word } {
+                    let w = unquoted_literal_text(word) ?? ""
+                    if i == 0 {
+                        if one_of(w, ["tee", "xargs", "cp", "mv", "rm", "mkdir", "touch", "ln", "rmdir"]) { writes = true }
+                        if one_of(w, ["find", "ls", "grep", "egrep", "fgrep", "xargs"]) { looks = true }
+                    }
+                    for part in word.parts { if part is WordPart.Literal { text, quoted } && !quoted && (text.contains("*") || text.contains("?") || text.contains("[")) { looks = true } }
+                }
+            }
+        } else { writes = true }
+        if writes && lists { return true }
+        if looks { lists = true }
+    }
+    false
+}
+
+/// Is what this command says on its error channel thrown away?
+priv fn silenced(redirs: Vec<RedirKind>) -> bool {
+    for r in redirs {
+        let target: Option<str> = match r {
+            RedirKind.ErrOut { target } | RedirKind.ErrAppend { target } | RedirKind.BothOut { target } | RedirKind.BothAppend { target } => unquoted_literal_text(target)
+            _ => .None
+        }
+        if target == .Some("/dev/null") { return true }
+    }
+    false
+}
+
+/// A shell that starts with these files, as `bash -c` would: with an environment, and without a memory of earlier runs.
+pub fn ShellState.fresh(move vfs: Vfs, cwd: str, env: Vec<EnvEntry>, limits: SandboxLimits, now: i64) -> ShellState {
+    let st = ShellState.new_with_config(cwd, [], env, limits, GuardPolicy {}, now)
+    vfs.strict = true
+    vfs.set_limits(limits.effective_max_vfs_bytes(), limits.effective_max_file_size(), limits.effective_max_file_count())
+    st.vfs = vfs
+    st
+}
+
+/// Runs a script, or leaves. Look at `vfs.leaving` afterwards.
+pub fn ShellState.run_strict(mut st: ShellState, script: str) -> CmdResult {
+    let nothing = CmdResult { exit_code: 0, stdout: "", stderr: "" }
+    let tokens = tokenize(script) catch {
+        LexError { message } => {
+            st.vfs.leave(message)
+            return nothing
+        }
+    }
+    let prog = parse(tokens) catch {
+        ParseError { message } => {
+            st.vfs.leave(message)
+            return nothing
+        }
+    }
+    let res = st.eval_program(prog, "")
+    if st.gate_limit_hit is .Some(why) { st.vfs.leave(why) }
+    if st.stdout_truncated || st.stderr_truncated { st.vfs.leave("a lot of output") }
+    if st.vfs.last_guard_error is .Some(e) { st.vfs.leave(e.message()) }
+    // What bloodkit says about itself is never what Linux would say.
+    if res.stderr.contains("bloodkit: ") || res.stdout.contains("bloodkit: ") || res.stderr.starts_with("bash: ") { st.vfs.leave("an error message") }
+    res
+}

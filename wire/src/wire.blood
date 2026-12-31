@@ -1,0 +1,94 @@
+namespace bloodhut.wire
+
+/// What the front door can ask of a program that holds simulated huts.
+pub const NEW: u8 = 1
+pub const RUN: u8 = 2
+pub const PUT: u8 = 3
+pub const GET: u8 = 4
+pub const FORK: u8 = 5
+pub const PACK: u8 = 6
+pub const DROP: u8 = 7
+pub const LIST: u8 = 8
+
+/// And what it answers.
+pub const DONE: u8 = 0
+/// Real Linux has to do this. The hut is as it was before.
+pub const LEFT: u8 = 1
+pub const MISSING: u8 = 2
+
+/// A message: four bytes with its length, one that says what it is, eight with the number of the hut, and then its parts.
+pub const HEAD: u64 = 13
+/// No message is longer.
+pub const MOST: u64 = 256 * 1024 * 1024
+
+pub struct Message {
+    pub kind: u8
+    pub hut: u64
+    pub parts: Vec<Vec<u8>>
+}
+
+pub fn Message.text(m: Message, i: u64) -> str {
+    if i < m.parts.len() { std.text.from_utf8_lossy(m.parts[i]) } else { "" }
+}
+
+pub fn Message.number(m: Message, i: u64) -> i64 {
+    std.num.parse_i64(m.text(i)) ?? 0
+}
+
+/// Begins a message. Add its parts with `part`, and end it with `finish`.
+pub fn begin(mut out: std.bytes.Bytes, kind: u8, hut: u64) -> u64 {
+    let at = out.len()
+    out.push_u32_le(0)
+    out.push_byte(kind)
+    out.push_u64_le(hut)
+    at
+}
+
+pub fn part(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+pub fn finish(mut out: std.bytes.Bytes, at: u64) {
+    let n = (out.len() - at - 4).to_u32()
+    let head = out.slice_mut(at, at + 4)
+    head[0] = (n & 255).to_u8()
+    head[1] = (n >> 8 & 255).to_u8()
+    head[2] = (n >> 16 & 255).to_u8()
+    head[3] = (n >> 24 & 255).to_u8()
+}
+
+/// How many bytes the message at the start of `data` has, or nothing if that isn't known yet.
+pub fn length(data: [u8]) -> Option<u64> {
+    if data.len() < 4 { return .None }
+    .Some(4 + data[0].to_u64() + (data[1].to_u64() << 8) + (data[2].to_u64() << 16) + (data[3].to_u64() << 24))
+}
+
+/// Reads one whole message.
+pub fn read(data: [u8]) -> Message fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let _ = r.u32_le() ?? fail std.Malformed { at: 0 }
+    let kind = r.u8() ?? fail std.Malformed { at: 4 }
+    let hut = r.u64_le() ?? fail std.Malformed { at: 5 }
+    let parts: Vec<Vec<u8>> = []
+    while r.remaining() > 0 {
+        let n = r.u32_le() ?? fail std.Malformed { at: r.pos() }
+        let body = r.take(n.to_u64()) ?? fail std.Malformed { at: r.pos() }
+        parts.push(body.to_vec())
+    }
+    Message { kind, hut, parts }
+}
+
+test "a message can be read back" {
+    let out = std.bytes.Bytes.new()
+    let at = begin(mut out, RUN, 7)
+    part(mut out, "echo hi")
+    part(mut out, "")
+    part(mut out, "-12")
+    finish(mut out, at)
+    assert length(out) == .Some(out.len())
+    let m = read(out)?
+    assert m.kind == RUN && m.hut == 7 && m.parts.len() == 3 && m.text(0) == "echo hi" && m.text(1) == "" && m.number(2) == -12
+    let cut = try read(out.view_range(0, out.len() - 1))
+    assert cut is .Err(_)
+}

@@ -1,0 +1,110 @@
+namespace bloodhut
+
+/// Where a hut lives.
+pub enum Place {
+    /// In a program that simulates it.
+    Quick { shell: u64, life: u64 }
+    Linux { machine: str }
+    /// Saved on the disk, with its memory. It takes no memory here.
+    Asleep
+}
+
+/// Something that happened in a simulated hut. If its program breaks, all of it is done again in Linux.
+pub enum Step {
+    Put { path: str, data: Vec<u8> }
+    Run { script: str }
+}
+
+pub struct Hut {
+    id: str
+    number: u64
+    place: Place
+    cwd: str = "/work"
+    env: Vec<str> = []
+    internet: bool = true
+    /// "simulated" or "linux" if it may only live there. For tests and comparisons.
+    only: str = ""
+    made: u64 = 0
+    used: u64 = 0
+    runs: u64 = 0
+    quick_runs: u64 = 0
+    story: Vec<Step> = []
+}
+
+pub fn Hut.where_(h: Hut) -> str {
+    match h.place {
+        .Quick { .. } => "simulated"
+        .Linux { .. } => "linux"
+        .Asleep => "asleep"
+    }
+}
+
+/// All huts, and the machines that wait for one.
+pub shareable service Yard {
+    /// Waits until nobody else is changing this hut, and gives it. End with `leave`.
+    fn enter(id: str) -> Option<Hut>
+    fn leave(id: str)
+    fn keep(h: Hut)
+    fn drop(id: str)
+    /// A run in Linux ended in this folder.
+    fn ended(id: str, cwd: str)
+    fn all() -> Vec<Hut>
+    fn next() -> u64
+    fn take_warm() -> Option<str>
+    fn add_warm(machine: str)
+    fn warm() -> u64
+    /// Snapshots that nobody needs any more.
+    fn discard(name: str)
+    fn discarded() -> Vec<str>
+}
+
+priv struct Book {
+    huts: Map<str, Hut> = Map.new<str, Hut>()
+    busy: Set<str> = Set.new<str>()
+    warm: Vec<str> = []
+    rubbish: Vec<str> = []
+    count: u64 = 0
+}
+
+pub layer Yard.Here: Yard needs { std.sys.Clock } {
+    let book: Shared<Mutex<Book>> = std.sync.Shared.new_mutex<Book>(Book {})
+
+    fn enter(id: str) -> Option<Hut> {
+        loop {
+            let r = std.sync.Shared.with_mutex(book, { mut b =>
+                if b.busy.contains(id) { (false, Option<Hut>.None) } else {
+                    let h = b.huts.lookup(id)
+                    if h is .Some(_) { let _ = b.busy.insert(id.clone()) }
+                    (true, h)
+                }
+            })
+            if r.0 { return r.1 }
+            std.sys.Clock.sleep(std.time.nanos(100_000))
+        }
+    }
+    fn leave(id: str) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.busy.remove(id) } }) }
+    fn keep(h: Hut) { std.sync.Shared.with_mutex(book, { mut b => b.huts.insert(h.id.clone(), h.clone()) }) }
+    fn drop(id: str) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.huts.remove(id) } }) }
+    fn ended(id: str, cwd: str) {
+        let now = std.sys.Clock.now() / 1_000_000
+        std.sync.Shared.with_mutex(book, { mut b =>
+            let _ = b.huts.modify(id, { mut h =>
+                if cwd.len() > 0 { h.cwd = cwd.clone() }
+                h.used = now
+                h.runs += 1
+            })
+        })
+    }
+    fn all() -> Vec<Hut> { std.sync.Shared.with_mutex(book, { b => [h.clone() for h in b.huts.values_view()] }) }
+    fn next() -> u64 {
+        std.sync.Shared.with_mutex(book, { mut b =>
+            b.count += 1
+            b.count
+        })
+    }
+    fn take_warm() -> Option<str> { std.sync.Shared.with_mutex(book, { mut b => if b.warm.is_empty() { .None } else { .Some(b.warm.pop() ?? "") } }) }
+    fn add_warm(machine: str) { std.sync.Shared.with_mutex(book, { mut b => b.warm.push(machine.clone()) }) }
+    fn warm() -> u64 { std.sync.Shared.with_mutex(book, { b => b.warm.len() }) }
+    fn discard(name: str) { std.sync.Shared.with_mutex(book, { mut b => b.rubbish.push(name.clone()) }) }
+    fn discarded() -> Vec<str> { std.sync.Shared.with_mutex(book, { mut b => std.mem.replace(mut b.rubbish, []) }) }
+}

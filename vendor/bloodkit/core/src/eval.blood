@@ -473,6 +473,7 @@ priv fn ShellState.eval_pipeline(mut st: ShellState, pl: Pipeline, mut sb: Stdin
         }
     }
 
+    if st.vfs.strict && pipe_races(pl.commands) { st.vfs.leave("a list of files that is made while files are made") }
     // Multi-stage pipeline: each stage runs in a subshell (shared VFS, isolated vars/cwd)
     let cur_in = sb.remaining()
     let combined_err = std.bytes.Bytes.new()
@@ -528,6 +529,7 @@ priv fn ShellState.eval_pipeline(mut st: ShellState, pl: Pipeline, mut sb: Stdin
 
 priv fn ShellState.eval_command(mut st: ShellState, cmd: Command, mut sb: StdinBuf, in_cond: bool) -> EvalResult {
     st.steps += 1
+    if st.vfs.leaving is .Some(_) { return EvalResult { exit_code: 1, stdout: "", stderr: "", flow: FlowKind.Exit { code: 1 } } }
     if st.steps > st.max_steps {
         st.gate_limit_hit = .Some("execution step limit exceeded")
         return EvalResult {
@@ -1117,6 +1119,7 @@ priv fn ShellState.eval_cond_expr(mut st: ShellState, expr: CondExpr, mut exp_er
         CondExpr.Unary { op, operand } => {
             let val = st.expand_word_single(operand, mut exp_err, mut exp_abort)
             if exp_abort { return false }
+            if st.vfs.strict && st.test_unsure([op.clone(), val.clone()]) is .Some(why) { st.vfs.leave(why) }
             st.eval_unary_test(op, val)
         }
         CondExpr.Binary { lhs, op, rhs } => {
@@ -1137,6 +1140,7 @@ priv fn ShellState.eval_cond_expr(mut st: ShellState, expr: CondExpr, mut exp_er
                 if exp_abort { return false }
                 return st.eval_regex_match(re_pat, lval)
             }
+            if st.vfs.strict && one_of(op, ["-nt", "-ot", "-ef"]) { st.vfs.leave("test $op") }
             let rval = st.expand_word_single(rhs, mut exp_err, mut exp_abort)
             if exp_abort { return false }
             if op == "<" { return lval < rval }
@@ -1292,6 +1296,7 @@ priv fn ShellState.eval_simple_command(mut st: ShellState, cmd: SimpleCommand, m
         for i in (arg_start + 1)..cmd.args.len() {
             rest_args.push(cmd.args[i].clone())
         }
+        if st.vfs.strict && decl_unsure(decl_name, rest_args) is .Some(why) { st.vfs.leave(why) }
         return st.eval_with_redirs(cmd.redirs, mut sb, { s, _b => s.eval_decl_builtin(decl_name.clone(), rest_args.clone()) })
     }
 
@@ -1370,6 +1375,11 @@ priv fn ShellState.eval_simple_command(mut st: ShellState, cmd: SimpleCommand, m
             st.dispatch_command(cmd_name, args, mut local_sb, false)
         }
         .None => st.dispatch_command(cmd_name, args, mut sb, false)
+    }
+
+    if st.vfs.complained {
+        st.vfs.complained = false
+        if !silenced(cmd.redirs) { st.vfs.leave("an error message") }
     }
 
     // Restore prefix env assignments
@@ -1503,6 +1513,11 @@ priv fn ShellState.dispatch_command(
         }
     }
 
+    if st.vfs.strict && st.unsure(cmd_name, args, sb.remaining()) is .Some(why) {
+        st.vfs.leave(why)
+        return EvalResult { exit_code: 1, stdout: "", stderr: "", flow: FlowKind.Exit { code: 1 } }
+    }
+
     // 0b. Gate allowlist + option-table hook
     let suspect_option: Option<str> = .None
     if st.gate_mode {
@@ -1533,6 +1548,7 @@ priv fn ShellState.dispatch_command(
     }
 
     let exec_res = st.dispatch_command_inner(cmd_name, args, mut sb)
+    if !exec_res.stderr.is_empty() { st.vfs.complained = true }
 
     if suspect_option is .Some(opt) {
         if exec_res.exit_code != 0 {
@@ -1727,6 +1743,7 @@ priv fn ShellState.resolve_input_redirs(
         match r {
             RedirKind.In { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return .Err(EvalResult { exit_code: 1, stdout: "", stderr: exp_err.clone(), flow: FlowKind.Exit { code: 1 } })
                 }
@@ -1793,6 +1810,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
         match r {
             RedirKind.Out { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
@@ -1815,6 +1833,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
             }
             RedirKind.Append { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
@@ -1838,6 +1857,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
             }
             RedirKind.ErrOut { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
@@ -1860,6 +1880,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
             }
             RedirKind.ErrAppend { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
@@ -1883,6 +1904,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
             }
             RedirKind.BothOut { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
@@ -1908,6 +1930,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
             }
             RedirKind.BothAppend { target } => {
                 let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if st.vfs.strict && (outside(st.cwd, name) || st.vfs.is_odd(normalize_path(st.cwd, name))) { st.vfs.leave(name) }
                 if exp_abort {
                     return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
@@ -2793,6 +2816,7 @@ priv fn ShellState.expand_one_word_multi(mut st: ShellState, w: Word, mut exp_er
     let final_words: Vec<str> = []
     for chunk in chunked {
         if !st.opt_noglob && chunk_has_unquoted_glob(chunk) {
+            if st.vfs.strict && outside(st.cwd, join_chunk_text(chunk)) { st.vfs.leave(join_chunk_text(chunk)) }
             let matches = st.expand_glob_chunk(chunk)
             if !matches.is_empty() {
                 for m in matches {
@@ -3025,6 +3049,7 @@ priv fn ShellState.read_param_raw(
     subscript: Option<Word>,
     mut exp_err: str
 ) -> Option<str> {
+    if st.vfs.strict && bash_own(name) { st.vfs.leave("$$$name") }
     if subscript is .Some(sub_w) {
         if subscript_is_at(.Some(sub_w.clone())) {
             let items = st.get_array_all(name)
@@ -3048,6 +3073,7 @@ priv fn ShellState.read_param_raw(
         return st.get_array_elem(name, idx)
     }
 
+    if st.vfs.strict && bash_own(name) { st.vfs.leave("$$$name") }
     if name == "?" { return .Some(i64_to_str(st.last_status.to_i64())) }
     if name == "#" { return .Some(std.text.show(st.pos_params.len())) }
     if name == "0" { return .Some(st.script_name.clone()) }
@@ -3088,6 +3114,7 @@ priv fn ShellState.expand_param_list(
     mut exp_err: str,
     mut exp_abort: bool
 ) -> Vec<str> {
+    if st.vfs.strict && bash_own(name) { st.vfs.leave("$$$name") }
     // Handle ${!arr[@]}
     if op is ParamOp.ArrayKeys {
         return st.get_array_keys(name)
@@ -4629,6 +4656,7 @@ priv fn ArithParser.try_parse_lvalue(mut ap: ArithParser, mut st: ShellState, mu
 }
 
 priv fn read_lvalue(mut st: ShellState, lv: LValue, mut exp_err: str, depth: u64) -> Result<i64, str> {
+    if lv is LValue.Scalar { name } && st.vfs.strict && bash_own(name) { st.vfs.leave("$$$name") }
     let raw_opt = match lv {
         LValue.Scalar { name } => st.get_scalar(name)
         LValue.ArrayElem { name, idx } => st.get_array_elem(name, idx)

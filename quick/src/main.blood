@@ -1,0 +1,169 @@
+namespace bloodhut.quick
+
+/// The simulation is for small work. What is bigger goes to real Linux.
+const LIMITS: bloodkit.SandboxLimits = bloodkit.SandboxLimits {
+    max_steps: 200_000
+    max_output_bytes: 4 * 1024 * 1024
+    max_vfs_bytes: 16 * 1024 * 1024
+    max_file_size: 4 * 1024 * 1024
+    max_file_count: 4096
+    max_call_depth: 40
+    max_regex_steps: 200_000
+    max_loop_iters: 100_000
+}
+
+priv struct Hut {
+    files: bloodkit.Vfs
+    cwd: str
+    env: Vec<bloodkit.EnvEntry>
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        try {
+            serve()?
+            0
+        } catch { std.sys.IoError { .. } => 1 }
+    }
+}
+
+priv fn serve() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let huts = Map.new<u64, Hut>()
+    let input = std.bytes.Bytes.with_capacity(65536)
+    let out = std.bytes.Bytes.with_capacity(65536)
+    while true {
+        let whole = if bloodhut.wire.length(input) is .Some(n) && input.len() >= n { n } else { 0 }
+        if whole == 0 {
+            if std.sys.Stdio.read_in(mut input)? == 0 { return }
+            continue
+        }
+        let m = bloodhut.wire.read(input.view_range(0, whole)) ?? return
+        input.consume(whole)
+        out.clear()
+        answer(mut huts, m, mut out)
+        std.sys.Stdio.write_out(out)?
+    }
+}
+
+priv fn say(mut out: std.bytes.Bytes, kind: u8, hut: u64, parts: Vec<str>) {
+    let at = bloodhut.wire.begin(mut out, kind, hut)
+    for p in parts { bloodhut.wire.part(mut out, p) }
+    bloodhut.wire.finish(mut out, at)
+}
+
+fn answer(mut huts: Map<u64, Hut>, m: bloodhut.wire.Message, mut out: std.bytes.Bytes) {
+    if m.kind == bloodhut.wire.NEW {
+        let env: Vec<bloodkit.EnvEntry> = []
+        let i: u64 = 1
+        while i + 1 < m.parts.len() {
+            env.push(bloodkit.EnvEntry { key: m.text(i), value: m.text(i + 1) })
+            i += 2
+        }
+        huts.insert(m.hut, Hut { files: bloodkit.Vfs.new("/work"), cwd: m.text(0), env })
+        say(mut out, bloodhut.wire.DONE, m.hut, [])
+        return
+    }
+    if m.kind == bloodhut.wire.DROP {
+        let _ = huts.remove(m.hut)
+        say(mut out, bloodhut.wire.DONE, m.hut, [])
+        return
+    }
+    let .Some(hut) = huts.remove(m.hut) else {
+        say(mut out, bloodhut.wire.MISSING, m.hut, [])
+        return
+    }
+    match m.kind {
+        bloodhut.wire.RUN => run(mut hut, m, mut out)
+        bloodhut.wire.PUT => {
+            // A file from outside. What doesn't fit in the simulation goes to Linux.
+            let path = m.text(0)
+            let data: Vec<u8> = if m.parts.len() > 1 { m.parts[1].clone() } else { [] }
+            hut.files.begin_run(m.number(2))
+            hut.files.strict = true
+            let fits = !bloodkit.outside("/work", path) && data.len() <= LIMITS.max_file_size && hut.files.total_bytes + data.len() <= LIMITS.max_vfs_bytes && hut.files.files.len() < LIMITS.max_file_count && !hut.files.is_dir(path)
+            if fits {
+                hut.files.ensure_parent_dirs(path)
+                fits = (try hut.files.write_file_bytes(path, data)) is .Ok(_)
+            }
+            if fits { hut.files.keep_run() } else { hut.files.undo_run() }
+            say(mut out, if fits { bloodhut.wire.DONE } else { bloodhut.wire.LEFT }, m.hut, [])
+        }
+        bloodhut.wire.GET => {
+            if hut.files.read_bytes_view(m.text(0)) is .Some(data) {
+                let at = bloodhut.wire.begin(mut out, bloodhut.wire.DONE, m.hut)
+                bloodhut.wire.part(mut out, data.view_of())
+                bloodhut.wire.finish(mut out, at)
+            } else { say(mut out, bloodhut.wire.MISSING, m.hut, []) }
+        }
+        bloodhut.wire.FORK => {
+            huts.insert(m.number(0).to_u64(), Hut { files: hut.files.clone(), cwd: hut.cwd.clone(), env: hut.env.clone() })
+            say(mut out, bloodhut.wire.DONE, m.hut, [])
+        }
+        bloodhut.wire.PACK => {
+            match try pack(hut.files) {
+                .Ok(data) => {
+                    let at = bloodhut.wire.begin(mut out, bloodhut.wire.DONE, m.hut)
+                    bloodhut.wire.part(mut out, hut.cwd)
+                    bloodhut.wire.part(mut out, data)
+                    bloodhut.wire.finish(mut out, at)
+                }
+                // The front door then does everything again in Linux.
+                .Err(_) => say(mut out, bloodhut.wire.MISSING, m.hut, [])
+            }
+        }
+        bloodhut.wire.LIST => {
+            let at = bloodhut.wire.begin(mut out, bloodhut.wire.DONE, m.hut)
+            for path in hut.files.files.keys_view() { bloodhut.wire.part(mut out, path) }
+            bloodhut.wire.finish(mut out, at)
+        }
+        _ => say(mut out, bloodhut.wire.MISSING, m.hut, [])
+    }
+    huts.insert(m.hut, move hut)
+}
+
+/// Runs a script as `bash -c` would, or leaves it to Linux and forgets that it tried.
+priv fn run(mut hut: Hut, m: bloodhut.wire.Message, mut out: std.bytes.Bytes) {
+    let now = m.number(1)
+    let files = std.mem.replace(mut hut.files, bloodkit.Vfs.new("/work"))
+    let shell = bloodkit.ShellState.fresh(move files, hut.cwd, hut.env, LIMITS, now)
+    shell.vfs.begin_run(now)
+    let r = shell.run_strict(m.text(0))
+    let why = shell.vfs.leaving.clone()
+    if why is .Some(_) { shell.vfs.undo_run() } else {
+        shell.vfs.keep_run()
+        hut.cwd = shell.cwd.clone()
+    }
+    hut.files = std.mem.replace(mut shell.vfs, bloodkit.Vfs.new("/work"))
+    match why {
+        .Some(w) => say(mut out, bloodhut.wire.LEFT, m.hut, [w])
+        .None => say(mut out, bloodhut.wire.DONE, m.hut, ["${r.exit_code}", hut.cwd.clone(), r.stdout, r.stderr])
+    }
+}
+
+/// Everything in the hut as a tar file, to move into Linux.
+priv fn pack(files: bloodkit.Vfs) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    // A link may point anywhere, so nothing is checked here. Linux decides what it means.
+    let w = tar.Writer.with_options(tar.Options.raw())
+    let dirs = files.dirs.items_view().to_vec()
+    dirs.sort()
+    for d in dirs {
+        if d == "/work" || d == "/tmp" || bloodkit.outside("/", d) { continue }
+        w.write_entry(tar.Header { mode: 0o755, mtime: files.times.lookup(d) ?? 0, ..tar.Header.dir("${d[1..]}/") }, [], mut out)?
+    }
+    for path in files.files.keys_view() {
+        if files.files.get_view(path) is .Some(data) {
+            let name = path[1..].clone()
+            let h = tar.Header { mode: 0o644, mtime: files.times.lookup(path) ?? 0, ..tar.Header.file(name, data.len()) }
+            w.write_entry(h, data.view_of(), mut out)?
+        }
+    }
+    for link in files.symlinks.keys_view() {
+        let name = link[1..].clone()
+        let target = files.symlinks.lookup(link) ?? ""
+        let h = tar.Header { mtime: files.times.lookup(link) ?? 0, ..tar.Header.symlink(name, target) }
+        w.write_entry(h, [], mut out)?
+    }
+    w.finish(mut out)?
+    out
+}

@@ -1,0 +1,227 @@
+namespace bloodhut
+
+// The web server. Every connection has a thread of its own, because a command can take long.
+
+priv const MOST_BODY: u64 = 200 * 1024 * 1024
+
+pub struct Asked {
+    method: str
+    path: str
+    query: str
+    /// The part of the address after `/huts/`, cut at the slashes.
+    parts: Vec<str>
+    body: Vec<u8>
+    stay: bool
+    /// Another website sent a visitor's browser here.
+    foreign: bool
+}
+
+@derive(std.Json)
+priv struct NewHut {
+    /// Files to begin with, by their path.
+    files: Map<str, str> = Map.new<str, str>()
+    env: Map<str, str> = Map.new<str, str>()
+    only: str = ""
+    internet: bool = true
+    /// A first command, so that one request is enough.
+    cmd: str = ""
+    timeout_ms: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Command {
+    cmd: str
+    timeout_ms: u64 = 0
+}
+
+@derive(std.Json)
+priv struct HowMany { count: u64 = 1 }
+
+@derive(std.Json)
+priv struct Seen {
+    id: str
+    lives: str
+    cwd: str
+    runs: u64
+    simulated_runs: u64
+}
+
+@derive(std.Json)
+priv struct First {
+    id: str
+    lives: str
+    @std.Json(omit_empty)
+    first: Option<Said> = .None
+}
+
+@derive(std.Json)
+priv struct List { huts: Vec<Seen>, ready: u64 }
+
+@derive(std.Json)
+priv struct Wrong { error: str }
+
+priv struct Answer { status: u64, kind: str, body: Vec<u8> }
+
+priv fn json<T: std.Json>(status: u64, v: T) -> Answer { Answer { status, kind: "application/json", body: std.bytes.of_str("${std.json.encode(v)}\n") } }
+
+priv fn wrong(status: u64, why: str) -> Answer { json(status, Wrong { error: why.clone() }) }
+
+priv fn seen(h: Hut) -> Seen { Seen { id: h.id.clone(), lives: h.where_(), cwd: h.cwd.clone(), runs: h.runs, simulated_runs: h.quick_runs } }
+
+/// Takes visitors, one after the other, until the server stops.
+pub fn hold_door(listener: std.os.Fd, stop: std.sync.Atomic<bool>) needs { Yard, Shells, Where, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let input = std.bytes.Bytes.with_capacity(16384)
+    let out = std.bytes.Bytes.with_capacity(16384)
+    while !stop.load(.Relaxed) {
+        let fd = std.sys.Net.accept(listener) ?? {
+            std.sys.Clock.sleep(std.time.millis(20))
+            continue
+        }
+        input.clear()
+        visit(fd, mut input, mut out)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn visit(fd: std.os.Fd, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { Yard, Shells, Where, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    while true {
+        let r = match hear(fd, mut input) {
+            .Some(r) => r
+            .None => return
+        }
+        let a = if r.foreign { wrong(403, "Only this computer may ask.") } else { answer(r) }
+        out.clear()
+        out.push_str("HTTP/1.1 ${a.status} ${if a.status < 300 { "OK" } else { "No" }}\r\nContent-Type: ${a.kind}\r\nContent-Length: ${a.body.len()}\r\n${if r.stay { "" } else { "Connection: close\r\n" }}\r\n")
+        out.push_bytes(a.body)
+        std.sys.Net.send(fd, out) ?? return
+        if !r.stay { return }
+    }
+}
+
+/// Reads one request, or nothing if the visitor left or made no sense.
+priv fn hear(fd: std.os.Fd, mut input: std.bytes.Bytes) -> Option<Asked> needs { std.sys.Net } {
+    let end: u64 = 0
+    while true {
+        end = std.bytes.find(input, 0, input.len(), b"\r\n\r\n")
+        if end < input.len() { break }
+        if input.len() > 65536 || (std.sys.Net.recv_upto(fd, mut input, 65536) ?? 0) == 0 { return .None }
+    }
+    let lines = std.text.from_utf8_lossy(input.view_range(0, end)).split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 { return .None }
+    let target = words[1].clone()
+    let mark = target.find("?") ?? target.len()
+    let path = target[..mark].clone()
+    let query = if mark < target.len() { target[mark + 1..].clone() } else { "" }
+    let a = Asked { method: words[0].clone(), path, query, parts: [], body: [], stay: words[2] == "HTTP/1.1", foreign: false }
+    a.parts = [p.clone() for p in a.path.split("/") if p.len() > 0]
+    let size: u64 = 0
+    for i in 1..lines.len() {
+        let at = lines[i].find(":") ?? continue
+        let v = lines[i][at + 1..].trim()
+        let name = lines[i][..at].clone()
+        match std.text.ascii_lower_str(name) {
+            "content-length" => size = std.num.parse_u64(v) ?? return .None
+            "transfer-encoding" => return .None
+            "connection" => if std.text.eq_ignore_ascii_case(v, "close") { a.stay = false }
+            // A page on the internet can send a browser here, but the browser then says where it came from.
+            "origin" => if !v.starts_with("http://localhost:") && !v.starts_with("http://127.0.0.1:") { a.foreign = true }
+            "host" => if !v.starts_with("localhost") && !v.starts_with("127.0.0.1") { a.foreign = true }
+            "expect" => std.sys.Net.send(fd, "HTTP/1.1 100 Continue\r\n\r\n") ?? return .None
+            _ => {}
+        }
+    }
+    if size > MOST_BODY { return .None }
+    let from = end + 4
+    while input.len() < from + size { if (std.sys.Net.recv_upto(fd, mut input, from + size - input.len()) ?? 0) == 0 { return .None } }
+    a.body = input.view_range(from, from + size).to_vec()
+    input.consume(from + size)
+    .Some(a)
+}
+
+priv fn answer(r: Asked) -> Answer needs { Yard, Shells, Where, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    try { route(r)? } catch {
+        Gone {} => wrong(404, "There is no such hut.")
+        Trouble { why } => wrong(500, why)
+        std.json.Bad { .. } => wrong(400, "That isn't the JSON I expected.")
+    }
+}
+
+priv fn route(r: Asked) -> Answer needs { Yard, Shells, Where, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Gone, Trouble, std.json.Bad } {
+    let get = r.method == "GET"
+    let post = r.method == "POST"
+    let n = r.parts.len()
+    if n == 0 && get { return Answer { status: 200, kind: "text/html; charset=utf-8", body: std.bytes.of_str(PAGE) } }
+    if n == 1 && r.parts[0] == "health" && get { return json(200, List { huts: [], ready: Yard.warm() }) }
+    if n == 0 || r.parts[0] != "huts" { return wrong(404, "There is nothing here.") }
+    if n == 1 {
+        if get { return json(200, List { huts: [seen(h) for h in Yard.all()], ready: Yard.warm() }) }
+        if !post { return wrong(405, "GET or POST.") }
+        let w = if r.body.len() == 0 { NewHut {} } else { std.json.decode_bytes<NewHut>(r.body)? }
+        let env: Vec<str> = []
+        for k in w.env.keys_view() { env.push("$k=${w.env.lookup(k) ?? ""}") }
+        let h = new_hut(env, w.only, w.internet)?
+        for path in w.files.keys_view() { put_file(h.id, path, std.bytes.of_str(w.files.lookup(path) ?? ""))? }
+        let first: Option<Said> = if w.cmd.len() > 0 { .Some(run_in(h.id, w.cmd, w.timeout_ms)?) } else { .None }
+        return json(201, First { id: h.id, lives: if first is .Some(f) { f.ran.clone() } else { h.where_() }, first })
+    }
+    let id = r.parts[1].clone()
+    if n == 2 {
+        if get {
+            let h = Yard.enter(id) ?? fail Gone {}
+            Yard.leave(id)
+            return json(200, seen(h))
+        }
+        if r.method != "DELETE" { return wrong(405, "GET or DELETE.") }
+        end_hut(id)?
+        return Answer { status: 204, kind: "application/json", body: [] }
+    }
+    match r.parts[2] {
+        "run" if post => {
+            let c = std.json.decode_bytes<Command>(r.body)?
+            json(200, run_in(id, c.cmd, c.timeout_ms)?)
+        }
+        "fork" if post => {
+            let c = if r.body.len() == 0 { HowMany {} } else { std.json.decode_bytes<HowMany>(r.body)? }
+            json(201, List { huts: [seen(h) for h in fork_hut(id, c.count)?], ready: Yard.warm() })
+        }
+        "sleep" if post => json(200, seen(sleep_hut(id)?))
+        "files" => {
+            if !r.query.starts_with("path=") { return wrong(400, "Say which file, with ?path=") }
+            let path = decoded(r.query[5..])
+            if r.method == "PUT" {
+                put_file(id, path, r.body)?
+                return Answer { status: 204, kind: "application/json", body: [] }
+            }
+            match get_file(id, path)? {
+                .Some(data) => Answer { status: 200, kind: "application/octet-stream", body: data }
+                .None => wrong(404, "There is no such file.")
+            }
+        }
+        _ => wrong(404, "There is nothing here.")
+    }
+}
+
+priv fn decoded(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            let two = std.enc.hex_decode_vec(s[i + 1..i + 3].clone()) ?? []
+            if two.len() == 1 {
+                out.push_byte(two[0])
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(if c == '+' { ' ' } else { c })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "paths in a link" {
+    assert decoded("a%20b/%c3%a9+c") == "a b/é c"
+    assert decoded("100%") == "100%"
+}

@@ -1,0 +1,85 @@
+namespace bloodhut
+
+/// One of the programs that hold simulated huts, and the way to talk to it. If it breaks, its huts are gone from it, and
+/// a new one takes its place. The number says which one this is, so that a hut can tell that its own has gone.
+pub struct Shell {
+    child: std.sys.IoChild
+    life: u64
+    input: std.bytes.Bytes
+    out: std.bytes.Bytes
+}
+
+/// The program that held this hut broke.
+@derive(Copy)
+pub struct Broke {}
+
+priv fn born(program: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    // It gets no environment, so nothing in ours can leak into a hut.
+    let c = std.sys.Command { env: .Some(["LANG=C.UTF-8"]), stderr: .Null, ..std.sys.command(program) }
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+}
+
+pub fn Shell.open(program: str) -> Shell needs { std.sys.Process } fails { std.sys.IoError } {
+    Shell { child: born(program)?, life: 1, input: std.bytes.Bytes.with_capacity(65536), out: std.bytes.Bytes.with_capacity(65536) }
+}
+
+pub fn Shell.close(move s: Shell) needs { std.sys.Process } {
+    let Shell { child, .. } = move s
+    std.sys.IoChild.abort(move child)
+}
+
+/// Asks one thing and waits for the answer.
+pub fn Shell.ask(mut s: Shell, program: str, kind: u8, hut: u64, parts: [Vec<u8>]) -> bloodhut.wire.Message needs { std.sys.Process } fails { Broke } {
+    s.out.clear()
+    let at = bloodhut.wire.begin(mut s.out, kind, hut)
+    for p in parts { bloodhut.wire.part(mut s.out, p) }
+    bloodhut.wire.finish(mut s.out, at)
+    if s.exchange() is .Some(m) { return m }
+    // It broke, by a mistake in the simulation. The other programs don't notice.
+    let next = born(program) ?? fail Broke {}
+    let old = std.mem.replace(mut s.child, move next)
+    std.sys.IoChild.abort(move old)
+    s.life += 1
+    fail Broke {}
+}
+
+priv fn Shell.exchange(mut s: Shell) -> Option<bloodhut.wire.Message> {
+    s.input.clear()
+    s.child.write_all(s.out) ?? return .None
+    while true {
+        if bloodhut.wire.length(s.input) is .Some(n) && s.input.len() >= n { break }
+        if (s.child.read_stdout_some(mut s.input) ?? 0) == 0 { return .None }
+    }
+    .Some(bloodhut.wire.read(s.input) ?? return .None)
+}
+
+/// The programs that hold simulated huts.
+pub shareable service Shells {
+    fn count() -> u64
+    /// Which life this program is in. It gets another one after it broke.
+    fn life(which: u64) -> u64
+    fn ask(which: u64, kind: u8, hut: u64, parts: [Vec<u8>]) -> bloodhut.wire.Message fails { Broke }
+}
+
+pub layer Shells.Crew(move program: str, count: u64): Shells needs { std.sys.Process } fails { std.sys.IoError } {
+    let crew: Vec<Mutex<Shell>> = hire(program, count)?
+    defer dismiss(move crew)
+
+    fn count() -> u64 { crew.len() }
+    fn life(which: u64) -> u64 { crew[which % crew.len()].with({ s => s.life }) }
+    fn ask(which: u64, kind: u8, hut: u64, parts: [Vec<u8>]) -> bloodhut.wire.Message fails { Broke } {
+        let r: Result<bloodhut.wire.Message, Broke> = crew[which % crew.len()].with({ mut s => try s.ask(program, kind, hut, parts) })
+        r?
+    }
+}
+
+priv fn hire(program: str, count: u64) -> Vec<Mutex<Shell>> needs { std.sys.Process } fails { std.sys.IoError } {
+    let crew = Vec.new_linear<Mutex<Shell>>()
+    errdefer dismiss(move crew)
+    for _ in 0..count { crew.push_linear(std.sync.Mutex.new(Shell.open(program)?)) }
+    crew
+}
+
+priv fn dismiss(move crew: Vec<Mutex<Shell>>) needs { std.sys.Process } {
+    crew.drain_with({ move m => Shell.close(std.sync.Mutex.into_inner(move m)) })
+}

@@ -1,0 +1,108 @@
+"""Tests what the huts promise, against a server that runs: python3 tests/huts.py [port]"""
+import http.client, json, os, signal, subprocess, sys, threading, time
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 7474
+def call(m, p, b=None, raw=False):
+    c = http.client.HTTPConnection('localhost', PORT, timeout=60)
+    c.request(m, p, json.dumps(b) if isinstance(b, (dict, list)) else b); r = c.getresponse(); d = r.read(); c.close()
+    return (r.status, d) if raw else json.loads(d) if d else None
+new = lambda **k: call('POST', '/huts', k)['id']
+run = lambda h, cmd, **k: call('POST', f'/huts/{h}/run', {'cmd': cmd, **k})
+lives = lambda h: call('GET', f'/huts/{h}')['lives']
+end = lambda h: call('DELETE', f'/huts/{h}')
+bad = []
+def test(f):
+    t = time.time()
+    try: f(); print('ok   %-62s %5.0f ms' % (f.__doc__, (time.time() - t) * 1e3))
+    except Exception as e: bad.append(f.__doc__); print('FAIL %s: %r' % (f.__doc__, e))
+def eq(a, b):
+    if a != b: raise AssertionError(f'{a!r} is not {b!r}')
+
+@test
+def _():
+    "files, links and the folder come along to Linux"
+    h = new(files={'src/a.txt': 'one\n', '/tmp/t': 'tmp'})
+    eq(run(h, 'mkdir -p "deep/er dir/x" empty; echo "é ü" > "deep/er dir/y z"; ln -s src/a.txt link; cd deep')['ran'], 'simulated')
+    r = run(h, 'uname -s; pwd; cat ../link "er dir/y z" /tmp/t; ls -A .. ; ls -d ../empty; test -d "er dir/x" && echo dir')
+    eq(r['ran'], 'linux'); eq(r['out'], 'Linux\n/work/deep\none\né ü\ntmpdeep\nempty\nlink\nsrc\n../empty\ndir\n'); eq(r['cwd'], '/work/deep'); end(h)
+@test
+def _():
+    "a half-done simulated run leaves no traces"
+    h = new(); run(h, 'echo keep > a; mkdir d; ln -s a l')
+    r = run(h, 'echo gone > a; rm -r d; mkdir e; rm l; echo n > new; cd /tmp; python3 -c "import os; print(sorted(os.listdir(\'/work\')), open(\'/work/a\').read())"')
+    eq(r['out'], "['a', 'e', 'new'] gone\n\n"); end(h)   # Linux did the whole run, once
+    h = new(only='simulated'); run(h, 'echo keep > a; mkdir d; ln -s a l')
+    eq(run(h, 'echo gone > a; rm -r d; mkdir e; rm l; echo n > new; cd /tmp; python3 -c 1')['ran'], 'nowhere')
+    eq(run(h, 'cat a l; ls; pwd')['out'], 'keep\nkeep\na\nd\nl\n/work\n'); end(h)
+@test
+def _():
+    "a crash of the simulation is not noticed: the hut goes on in Linux"
+    h = new(files={'in.txt': '3\n1\n2\n'}); run(h, 'sort in.txt > out.txt; mkdir d; cd d'); run(h, 'echo x > y')
+    os.kill(int(subprocess.check_output(['pgrep', '-nf', 'bloodhut-quick'])), 0)
+    for p in subprocess.check_output(['pgrep', '-f', 'bloodhut-quick']).split(): os.kill(int(p), signal.SIGKILL)
+    r = run(h, 'pwd; cat ../out.txt y'); eq(r['out'], '/work/d\n1\n2\n3\nx\n'); eq(r['ran'], 'linux'); end(h)
+    h = new(cmd='echo again'); eq(lives(h), 'simulated'); end(h)
+@test
+def _():
+    "a copy of a simulated hut goes its own way"
+    h = new(); run(h, 'echo 1 > n'); k = call('POST', f'/huts/{h}/fork', {'count': 3})['huts']; eq(len(k), 3)
+    for i, c in enumerate(k): run(c['id'], f'echo {i} >> n')
+    eq([run(c['id'], 'cat n')['out'] for c in k], ['1\n0\n', '1\n1\n', '1\n2\n']); eq(run(h, 'cat n')['out'], '1\n')
+    for c in k: end(c['id'])
+    end(h)
+@test
+def _():
+    "a copy of a Linux hut has the programs that were running"
+    h = new(only='linux'); run(h, 'nohup sh -c "i=0; while :; do i=\\$((i+1)); echo \\$i > /tmp/n; sleep 0.05; done" >/dev/null 2>&1 &'); time.sleep(.4)
+    c = call('POST', f'/huts/{h}/fork', {'count': 2})['huts']; eq(len(c), 2)
+    a = int(run(c[0]['id'], 'cat /tmp/n')['out']); time.sleep(.3); b = int(run(c[0]['id'], 'cat /tmp/n')['out'])
+    if not b > a > 3: raise AssertionError((a, b))
+    run(c[0]['id'], 'echo mine > /work/x'); eq(run(c[1]['id'], 'ls /work')['out'], '')
+    for x in c: end(x['id'])
+    end(h)
+@test
+def _():
+    "a hut wakes up with its memory, files and folder"
+    h = new(only='linux'); run(h, 'cd /tmp; echo secret > /dev/shm/m; nohup sleep 1000 >/dev/null 2>&1 & cd /tmp; echo f > f')
+    eq(call('POST', f'/huts/{h}/sleep')['lives'], 'asleep')
+    r = run(h, 'cat /dev/shm/m f; pgrep -c sleep; pwd'); eq(r['out'], 'secret\nf\n1\n/tmp\n'); eq(lives(h), 'linux'); end(h)
+@test
+def _():
+    "a command that takes too long is stopped, and says so"
+    h = new(); t = time.time(); r = run(h, 'echo a; sleep 30', timeout_ms=500); eq((r['timed_out'], r['code']), (True, 124))
+    if time.time() - t > 5: raise AssertionError('slow')
+    end(h)
+@test
+def _():
+    "files of any kind go in and out"
+    d = bytes(range(256)) * 5000; h = new()
+    eq(call('PUT', f'/huts/{h}/files?path=b%20c.bin', d, raw=True)[0], 204); eq(lives(h), 'simulated')
+    eq(call('GET', f'/huts/{h}/files?path=/work/b%20c.bin', raw=True)[1], d)
+    r = run(h, 'wc -c < "b c.bin"; md5sum < "b c.bin"'); import hashlib; eq(r['out'], f'{len(d)}\n{hashlib.md5(d).hexdigest()}  -\n')
+    eq(call('GET', f'/huts/{h}/files?path=b%20c.bin', raw=True)[1], d)
+    eq(call('PUT', f'/huts/{h}/files?path=n/e/w', b'x' * 9_000_000, raw=True)[0], 204); eq(run(h, 'wc -c n/e/w')['out'], '9000000 n/e/w\n')
+    eq(call('GET', f'/huts/{h}/files?path=nope', raw=True)[0], 404); end(h)
+@test
+def _():
+    "many commands in one hut at the same time"
+    h = new(); out = []
+    def one(i): out.append(run(h, f'echo {i} >> log; python3 -c "print({i})"')['out'])
+    ts = [threading.Thread(target=one, args=(i,)) for i in range(12)]; [t.start() for t in ts]; [t.join() for t in ts]
+    eq(sorted(map(int, out)), list(range(12))); eq(sorted(map(int, run(h, 'cat log')['out'].split())), list(range(12))); end(h)
+@test
+def _():
+    "an environment is the same in both worlds"
+    h = new(env={'NAME': 'Ada L', 'X': '1=2'}); c = 'echo "$NAME|$X|$HOME|$USER|$PATH|$LANG|$PWD|$0|$#|$UNSET|"'
+    a = run(h, c); b = run(h, c + '; true $RANDOM'); eq((a['ran'], b['ran']), ('simulated', 'linux')); eq(a['out'], b['out']); end(h)
+@test
+def _():
+    "the internet works in Linux, and can be left out"
+    h = new(cmd='python3 -c 1'); eq(run(h, 'curl -s -o /dev/null -w "%{http_code}" https://deb.debian.org/', timeout_ms=15000)['out'], '200'); end(h)
+    h = new(internet=False, only='linux'); r = run(h, 'curl -s -m 2 https://deb.debian.org/ || echo no'); eq(r['out'], 'no\n'); end(h)
+@test
+def _():
+    "strangers and nonsense are refused"
+    c = http.client.HTTPConnection('localhost', PORT); c.request('GET', '/huts', headers={'Origin': 'https://evil.example'}); eq(c.getresponse().status, 403)
+    c = http.client.HTTPConnection('localhost', PORT); c.request('GET', '/huts', headers={'Host': 'evil.example'}); eq(c.getresponse().status, 403)
+    eq(call('POST', '/huts/nope/run', {'cmd': 'ls'}, raw=True)[0], 404); eq(call('POST', '/huts', '{"cmd":', raw=True)[0], 400); eq(call('GET', '/x', raw=True)[0], 404)
+print('\n%s' % ('All good.' if not bad else f'{len(bad)} failed'))
+sys.exit(1 if bad else 0)

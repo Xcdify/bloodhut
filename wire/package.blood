@@ -1,0 +1,6 @@
+/// How the front door and the simulated shells talk to each other.
+Package {
+    name: "bloodhut.wire"
+    src: "src"
+    caps: []
+}

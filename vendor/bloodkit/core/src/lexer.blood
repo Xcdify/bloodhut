@@ -186,6 +186,12 @@ pub fn tokenize(src: str) -> Vec<Token> fails { LexError } {
             continue
         }
 
+        // For Bloodhut: bash also takes other numbers before > and <, and those would be read as words here.
+        if ch >= '0' && ch <= '9' {
+            let j = i
+            while j < n && src.byte(j) >= '0' && src.byte(j) <= '9' { j += 1 }
+            if j < n && (src.byte(j) == '>' || src.byte(j) == '<') && (j > i + 1 || ch >= '3') { fail LexError { message: "a numbered channel" } }
+        }
         // Redirections with optional fd prefix 0, 1, 2
         if (ch == '0' || ch == '1' || ch == '2') && i + 1 < n {
             let nxt = src.byte(i + 1)

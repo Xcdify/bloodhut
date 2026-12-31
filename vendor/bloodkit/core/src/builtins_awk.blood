@@ -2292,7 +2292,8 @@ priv fn builtin_awk(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult
     // Determine whether we have any non-BEGIN/non-END rules
     let has_main_rules = for r in prog.rules {
         match r.kind {
-            AwkRuleKind.Begin | AwkRuleKind.End => {}
+            // For Bloodhut: a program with only an END rule reads its input too, to count the lines.
+            AwkRuleKind.Begin => {}
             _ => break true
         }
     } else {

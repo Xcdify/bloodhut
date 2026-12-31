@@ -1,0 +1,22 @@
+# Stage 2: boots the Debian of stage 1 and installs what people use.
+set timeout 900
+source [file join [file dirname [info script]] expect.tcl]
+set tools "curl wget git python3 python3-pip python3-venv gcc g++ libc6-dev make jq gawk ripgrep procps iproute2 iputils-ping sudo less file bc xxd unzip zip openssh-client sqlite3 patch bsdextrautils xz-utils"
+spawn ./out/mitosis run out/vmlinuz out/initrd.gz --cpus 4 --disk $env(DISK) --net
+expect "mitosis# "
+cmd "export DEBIAN_FRONTEND=noninteractive PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+cmd "for s in bookworm bookworm-updates; do echo \"deb http://deb.debian.org/debian \$s main\"; done > /etc/apt/sources.list"
+cmd "echo 'deb http://deb.debian.org/debian-security bookworm-security main' >> /etc/apt/sources.list"
+cmd "(apt-get -o Acquire::Retries=3 update -qq && apt-get -o Acquire::Retries=3 -o Dpkg::Use-Pty=0 install -y -qq --no-install-recommends $tools) > /tmp/apt.log 2>&1 || (tail -20 /tmp/apt.log; false)"
+cmd "curl -fsSLo /tmp/node.tar.xz https://nodejs.org/dist/$env(NODE)/node-$env(NODE)-linux-arm64.tar.xz && echo '$env(NODESUM)  /tmp/node.tar.xz' | sha256sum -c -"
+cmd "tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 && rm -f /usr/local/*.md /usr/local/LICENSE"
+# In a machine that is thrown away, pip may install beside Debian's own packages.
+cmd "printf '\[global\]\\nbreak-system-packages = true\\nroot-user-action = ignore\\n' > /etc/pip.conf"
+# Tells the front door in which folder a command ended. Bash reads this before `bash -c`, because BASH_ENV names it.
+cmd "printf 'unset BASH_ENV\\ntrap '\"'\"'printf \"\\\\036%%s\\\\036\" \"\$PWD\" >&2'\"'\"' EXIT\\n' > /etc/hut.sh && cat /etc/hut.sh"
+cmd "echo hut > /etc/hostname && printf '127.0.0.1 localhost hut\\n' > /etc/hosts && mkdir -p /work"
+cmd "python3 --version && node --version && npm --version && git --version && gcc --version | head -1 && bash --version | head -1"
+cmd "rm -rf /var/cache/apt/archives/*.deb /tmp/* && df -h / && sync"
+# This Debian has no poweroff of its own.
+send "echo o > /proc/sysrq-trigger\r"
+expect eof

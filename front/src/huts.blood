@@ -1,0 +1,299 @@
+namespace bloodhut
+
+/// There is no such hut.
+@derive(Copy)
+pub struct Gone {}
+
+/// What a command said.
+@derive(std.Json)
+pub struct Said {
+    code: i64
+    out: str
+    err: str
+    cwd: str
+    /// "simulated" or "linux"
+    ran: str
+    /// How long it took here, in thousandths of a millisecond.
+    us: u64
+    @std.Json(omit_empty)
+    /// Why the hut became real Linux just now.
+    moved: str = ""
+    timed_out: bool = false
+}
+
+pub const HOME: [str; 6] = ["HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/bash", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"]
+
+/// Steps a simulated hut remembers. After that it becomes Linux, rather than remembering more and more.
+priv const STORY: u64 = 2000
+
+priv fn seconds() -> Vec<u8> needs { std.sys.Clock } { std.bytes.of_str("${std.sys.Clock.wall().ns / 1_000_000_000}") }
+
+priv fn millis() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn full(path: str) -> str { std.path.normalize(if path.starts_with("/") { path.clone() } else { "/work/$path" }) }
+
+/// A new hut. It costs nothing until something happens in it.
+pub fn new_hut(env: Vec<str>, only: str, internet: bool) -> Hut needs { Yard, Shells, std.sys.Clock, Where, std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let number = Yard.next()
+    let all = [e.clone() for e in HOME.to_vec()]
+    for e in env { all.push(e.clone()) }
+    let now = millis()
+    let h = Hut { id: name_of(number), number, place: .Asleep, env: all, internet, only: only.clone(), made: now, used: now }
+    if only != "linux" {
+        let shell = number % Shells.count()
+        let parts: Vec<Vec<u8>> = [std.bytes.of_str("/work")]
+        for e in h.env {
+            let at = e.find("=") ?? continue
+            parts.push(std.bytes.of_str(e[..at]))
+            parts.push(std.bytes.of_str(e[at + 1..]))
+        }
+        // If the program broke since the last time, there is a new one by the second try.
+        for _ in 0..2u64 {
+            let made = try Shells.ask(shell, bloodhut.wire.NEW, number, parts)
+            if made is .Ok(_) {
+                h.place = .Quick { shell, life: Shells.life(shell) }
+                break
+            }
+        }
+    }
+    if h.place is .Asleep { h.place = .Linux { machine: machine_for(h)? } }
+    Yard.keep(h)
+    h
+}
+
+/// Names can't be guessed from each other by accident, but they are no secret.
+priv fn name_of(number: u64) -> str {
+    let x = (number * 2_654_435_761) % 4_294_967_296
+    let out = ""
+    for _ in 0..7u64 {
+        let i = x % 32
+        out.push("abcdefghjkmnpqrstuvwxyz023456789"[i..i + 1])
+        x = x / 32 + (number % 7) * 134_217_728 / 32
+    }
+    "$out$number"
+}
+
+/// A machine for this hut: one that is ready already, or a new one.
+priv fn machine_for(h: Hut) -> str needs { Yard, Where, std.sys.Unix, std.sys.Net } fails { Trouble } {
+    if h.internet && Yard.take_warm() is .Some(m) { return m }
+    let made = linux().make(BASE, 1, h.internet, 0)?
+    made.get_cloned(0) ?? fail trouble("There is no machine free.")
+}
+
+/// Runs a command as `bash -c` does. If the simulation isn't sure of the answer, the hut becomes real Linux first.
+pub fn run_in(id: str, script: str, timeout_ms: u64) -> Said needs { Yard, Shells, std.sys.Clock, Where, std.sys.Unix, std.sys.Net } fails { Trouble, Gone } {
+    let t0 = std.perf.now_ns()
+    let .Some(h) = Yard.enter(id) else { fail Gone {} }
+    let why = ""
+    let carried: Option<str> = .None
+    {
+        defer Yard.leave(id)
+        if h.place is .Quick { shell, life } {
+            let m: Result<bloodhut.wire.Message, Broke> = if life != Shells.life(shell) { .Err(Broke {}) } else { try Shells.ask(shell, bloodhut.wire.RUN, h.number, [std.bytes.of_str(script), seconds()]) }
+            if m is .Ok(a) && a.kind == bloodhut.wire.DONE && h.story.len() < STORY {
+                h.cwd = a.text(1)
+                h.runs += 1
+                h.quick_runs += 1
+                h.used = millis()
+                h.story.push(.Run { script: script.clone() })
+                Yard.keep(h)
+                return Said { code: a.number(0), out: a.text(2), err: a.text(3), cwd: h.cwd, ran: "simulated", us: (std.perf.now_ns() - t0) / 1000 }
+            }
+            why = if m is .Ok(a) { a.text(0) } else { "the simulation broke" }
+            if h.only == "simulated" { return Said { code: -1, out: "", err: "", cwd: h.cwd, ran: "nowhere", us: (std.perf.now_ns() - t0) / 1000, moved: why } }
+            carried = move_in(mut h)?
+            Yard.keep(h)
+        }
+        if h.place is .Asleep {
+            wake(mut h)?
+            Yard.keep(h)
+        }
+    }
+    // Several commands at the same time are fine in Linux.
+    let machine = if h.place is .Linux { machine } { machine.clone() } else { "" }
+    let env = h.env.clone()
+    let cmd: Vec<str> = []
+    if carried is .Some(cwd) {
+        // The first command also unpacks the files, which saves a trip to the machine.
+        cmd = ["bash", "-c", "tar -xf /.hut.tar -C / && rm /.hut.tar; cd \"$$1\" && BASH_ENV=/etc/hut.sh exec bash -c \"$$2\"", "bash", cwd, script.clone()]
+        h.cwd = "/"
+    } else {
+        cmd = ["bash", "-c", script.clone()]
+        env.push("BASH_ENV=/etc/hut.sh")
+    }
+    let r = linux().run(machine, cmd, env, h.cwd, "", timeout_ms)?
+    let (err, cwd) = split_cwd(r.stderr)
+    Yard.ended(id, cwd)
+    Said { code: if r.timed_out { 124 } else { r.exit_code }, out: r.stdout, err, cwd: if cwd.len() > 0 { cwd } else { h.cwd }, ran: "linux", us: (std.perf.now_ns() - t0) / 1000, moved: why, timed_out: r.timed_out }
+}
+
+/// Bash ends by saying where it is, between two marks at the end of its errors.
+priv fn split_cwd(err: str) -> (str, str) {
+    let parts = err.split("\u{1e}")
+    let n = parts.len()
+    if n < 3 || parts[n - 1].len() > 0 { return (err.clone(), "") }
+    let said = ""
+    for i in 0..n - 2 {
+        if i > 0 { said.push("\u{1e}") }
+        said.push(parts[i])
+    }
+    (said, parts[n - 2].clone())
+}
+
+/// Gives a simulated hut a machine, with the same files. Returns the folder to go to if there is a package to open.
+priv fn move_in(mut h: Hut) -> Option<str> needs { Yard, Shells, std.sys.Clock, Where, std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let machine = machine_for(h)?
+    let cwd: Option<str> = .None
+    if h.place is .Quick { shell, life } {
+        let pack: Result<bloodhut.wire.Message, Broke> = if life == Shells.life(shell) { try Shells.ask(shell, bloodhut.wire.PACK, h.number, []) } else { .Err(Broke {}) }
+        match pack {
+            .Ok(p) if p.kind == bloodhut.wire.DONE => {
+                // An empty tar file is only zeros.
+                if p.parts.len() > 1 && p.parts[1].len() > 1024 {
+                    linux().put(machine, "/.hut.tar", p.parts[1])?
+                    cwd = .Some(p.text(0))
+                }
+                let _ = try Shells.ask(shell, bloodhut.wire.DROP, h.number, [])
+            }
+            // Its program broke. Everything that happened in the hut happens again, in Linux.
+            _ => {
+                h.cwd = "/work"
+                for s in h.story {
+                    match s {
+                        .Put { path, data } => linux().put(machine, path, data)?
+                        .Run { script } => {
+                            let env = h.env.clone()
+                            env.push("BASH_ENV=/etc/hut.sh")
+                            let r = linux().run(machine, ["bash", "-c", script.clone()], env, h.cwd, "", 60_000)?
+                            let at = split_cwd(r.stderr).1
+                            if at.len() > 0 { h.cwd = at }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    h.place = .Linux { machine }
+    h.story = []
+    cwd
+}
+
+priv fn saved_name(id: str) -> str { "hut-$id" }
+
+priv fn wake(mut h: Hut) needs { Yard, Where, std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let made = linux().make(saved_name(h.id), 1, h.internet, 0)?
+    h.place = .Linux { machine: made.get_cloned(0) ?? fail trouble("The hut didn't wake up.") }
+    Yard.discard(saved_name(h.id))
+}
+
+/// Saves a hut with its memory and lets go of its machine. A simulated hut has nothing to let go of.
+pub fn sleep_hut(id: str) -> Hut needs { Yard, Where, std.sys.Unix, std.sys.Net } fails { Trouble, Gone } {
+    let .Some(h) = Yard.enter(id) else { fail Gone {} }
+    defer Yard.leave(id)
+    if h.place is .Linux { machine } {
+        linux().save(machine, saved_name(id))?
+        linux().end(machine)?
+        h.place = .Asleep
+        Yard.keep(h)
+    }
+    h
+}
+
+/// Copies of a hut as it is now: files, and in Linux also its memory and the programs that run in it.
+pub fn fork_hut(id: str, count: u64) -> Vec<Hut> needs { Yard, Shells, std.sys.Clock, Where, std.sys.Unix, std.sys.Net } fails { Trouble, Gone } {
+    let .Some(h) = Yard.enter(id) else { fail Gone {} }
+    defer Yard.leave(id)
+    if count == 0 || count > 100 { fail trouble("From 1 to 100 copies.") }
+    let now = millis()
+    let copies: Vec<Hut> = []
+    for _ in 0..count {
+        let number = Yard.next()
+        copies.push(Hut { id: name_of(number), number, made: now, used: now, runs: 0, quick_runs: 0, ..h.clone() })
+    }
+    if h.place is .Quick { shell, life } && life == Shells.life(shell) {
+        for c in copies {
+            let r = Shells.ask(shell, bloodhut.wire.FORK, h.number, [std.bytes.of_str("${c.number}")]) ?? fail trouble("The simulation broke.")
+            if r.kind != bloodhut.wire.DONE { fail trouble("The simulation lost this hut.") }
+        }
+    } else {
+        if h.place is .Quick { .. } {
+            if move_in(mut h)? is .Some(cwd) { unpack(h, cwd)? }
+            Yard.keep(h)
+        }
+        let machines = if h.place is .Linux { machine } { linux().fork_(machine, count)? } else { linux().make(saved_name(id), count, h.internet, 0)? }
+        for i in 0..copies.len() {
+            copies[i].place = .Linux { machine: machines.get_cloned(i) ?? fail trouble("There weren't enough machines.") }
+            copies[i].cwd = h.cwd.clone()
+            copies[i].story = []
+        }
+    }
+    for c in copies { Yard.keep(c) }
+    copies
+}
+
+priv fn unpack(h: Hut, cwd: str) needs { Where, std.sys.Unix, std.sys.Net } fails { Trouble } {
+    if h.place is .Linux { machine } {
+        let _ = linux().run(machine, ["bash", "-c", "tar -xf /.hut.tar -C / && rm /.hut.tar"], h.env, "/", "", 60_000)?
+        let _ = cwd
+    }
+}
+
+pub fn end_hut(id: str) needs { Yard, Shells, Where, std.sys.Unix, std.sys.Net } fails { Gone } {
+    let .Some(h) = Yard.enter(id) else { fail Gone {} }
+    defer Yard.leave(id)
+    match h.place {
+        .Quick { shell, life } => if life == Shells.life(shell) { let _ = try Shells.ask(shell, bloodhut.wire.DROP, h.number, []) }
+        .Linux { machine } => { let _ = try linux().end(machine) }
+        .Asleep => Yard.discard(saved_name(id))
+    }
+    Yard.drop(id)
+}
+
+pub fn put_file(id: str, path: str, data: Vec<u8>) needs { Yard, Shells, std.sys.Clock, Where, std.sys.Unix, std.sys.Net } fails { Trouble, Gone } {
+    let .Some(h) = Yard.enter(id) else { fail Gone {} }
+    defer Yard.leave(id)
+    let to = full(path)
+    if h.place is .Quick { shell, life } && life == Shells.life(shell) {
+        let r = try Shells.ask(shell, bloodhut.wire.PUT, h.number, [std.bytes.of_str(to), data.clone(), seconds()])
+        if r is .Ok(m) && m.kind == bloodhut.wire.DONE {
+            h.story.push(.Put { path: to, data: data.clone() })
+            Yard.keep(h)
+            return
+        }
+    }
+    if h.only == "simulated" { fail trouble("The simulation can't hold this file.") }
+    if h.place is .Quick { .. } { if move_in(mut h)? is .Some(cwd) { unpack(h, cwd)? } }
+    if h.place is .Asleep { wake(mut h)? }
+    Yard.keep(h)
+    if h.place is .Linux { machine } {
+        let dir = std.path.parent(to) ?? "/"
+        let _ = linux().run(machine, ["mkdir", "-p", dir], h.env, "/", "", 10_000)?
+        linux().put(machine, to, data)?
+    }
+}
+
+pub fn get_file(id: str, path: str) -> Option<Vec<u8>> needs { Yard, Shells, std.sys.Clock, Where, std.sys.Unix, std.sys.Net } fails { Trouble, Gone } {
+    let .Some(h) = Yard.enter(id) else { fail Gone {} }
+    defer Yard.leave(id)
+    let from = full(path)
+    if h.place is .Quick { shell, life } && life == Shells.life(shell) {
+        let r = try Shells.ask(shell, bloodhut.wire.GET, h.number, [std.bytes.of_str(from)])
+        if r is .Ok(m) { return if m.kind == bloodhut.wire.DONE { m.parts.get_cloned(0) } else { .None } }
+    }
+    if h.place is .Quick { .. } {
+        if move_in(mut h)? is .Some(cwd) { unpack(h, cwd)? }
+        Yard.keep(h)
+    }
+    if h.place is .Asleep {
+        wake(mut h)?
+        Yard.keep(h)
+    }
+    if h.place is .Linux { machine } { linux().get(machine, from)? } else { .None }
+}
+
+test "where bash ended" {
+    let r = split_cwd("oops\n\u{1e}/work/a\u{1e}")
+    assert r.0 == "oops\n" && r.1 == "/work/a"
+    assert split_cwd("plain").0 == "plain" && split_cwd("plain").1 == ""
+    assert full("a/../b") == "/work/b" && full("/tmp/x") == "/tmp/x"
+}

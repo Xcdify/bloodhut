@@ -1,0 +1,12 @@
+/// Holds simulated huts: a shell and files in memory. It can read its input and write its output, and nothing else: the
+/// compiler refuses this program if any part of it could open a file, a socket or a process.
+Package {
+    name: "bloodhut.quick"
+    src: "src"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "bloodhut.wire", source: .Path { path: "../wire" } }
+        Dep { name: "bloodkit", source: .Path { path: "../vendor/bloodkit/core" } }
+        Dep { name: "tar", source: .Blood }
+    ]
+}

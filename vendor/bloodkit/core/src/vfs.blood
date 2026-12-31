@@ -21,6 +21,20 @@ pub struct Vfs {
     refused_paths: Set<str> = Set.new<str>()
     total_bytes: u64 = 0
     last_guard_error: Option<VfsGuardError> = .None
+    // For Bloodhut, see strict.blood.
+    strict: bool = false
+    leaving: Option<str> = .None
+    /// A command wrote an error message, and nobody looked yet where it went.
+    complained: bool = false
+    before: Option<Before> = .None
+    /// The time of this run, and when each file, folder and link last changed.
+    clock: i64 = 0
+    times: Map<str, i64> = Map.new<str, i64>()
+    times_before: Vec<(str, Option<i64>)> = []
+    /// Files that hold something else than text.
+    odd: Set<str> = Set.new<str>()
+    /// Files with letters outside ASCII.
+    wide: Set<str> = Set.new<str>()
 }
 
 @derive(Copy)
@@ -164,13 +178,13 @@ priv fn Vfs.index_add_child_pair(mut v: Vfs, parent: str, name: str) -> () {
     dir_children_insert(mut v.dir_children, parent, name)
 }
 
-priv fn Vfs.index_add_child(mut v: Vfs, abs_path: str) -> () {
+fn Vfs.index_add_child(mut v: Vfs, abs_path: str) -> () {
     if split_parent_child(abs_path) is .Some((parent, name)) {
         dir_children_insert(mut v.dir_children, parent, name)
     }
 }
 
-priv fn Vfs.index_remove_child(mut v: Vfs, abs_path: str) -> () {
+fn Vfs.index_remove_child(mut v: Vfs, abs_path: str) -> () {
     if v.files.contains(abs_path) || v.dirs.contains(abs_path) || v.symlinks.contains(abs_path) {
         return
     }
@@ -461,6 +475,8 @@ priv fn vfs_check_write_guard(v: Vfs, target_abs: str, new_len: u64) -> Result<(
 
 priv fn vfs_update_file_bytes(mut v: Vfs, abs_path: str, data: Vec<u8>) -> () {
     v.journal_record(abs_path)
+    v.stamp(abs_path)
+    v.note_text(abs_path, data)
     let is_new = !v.files.contains(abs_path)
     let old_len: u64 = match v.files.get_view(abs_path) {
         .Some(existing) => existing.len()
@@ -507,7 +523,9 @@ pub fn Vfs.ensure_parent_dirs(mut v: Vfs, abs_path: str) -> () {
         let parent = if cur.is_empty() { "/" } else { cur.clone() }
         cur.push("/")
         cur.push(parts[i])
+        v.keep_before()
         if v.dirs.insert(cur.clone()) {
+            v.stamp(cur)
             v.index_add_child_pair(parent, parts[i])
         }
     }
@@ -655,6 +673,8 @@ pub fn Vfs.make_symlink(mut v: Vfs, target: str, link_path: str) -> () fails { V
         v.last_guard_error = .Some(ge.clone())
         fail ge
     }
+    v.keep_before()
+    v.stamp(real_link)
     v.symlinks.insert(real_link.clone(), target.clone())
     v.index_add_child(real_link)
 }
@@ -886,6 +906,8 @@ pub fn Vfs.mkdir_checked(mut v: Vfs, abs_path: str, parents: bool) -> () fails {
                     v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: cur.clone() })
                     fail VfsGuardError.ReadOnly { path: cur }
                 }
+                v.keep_before()
+                v.stamp(cur)
                 let _ = v.dirs.insert(cur.clone())
                 v.index_add_child_pair(parent, seg)
             }
@@ -900,6 +922,8 @@ pub fn Vfs.mkdir_checked(mut v: Vfs, abs_path: str, parents: bool) -> () fails {
         v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
         fail VfsGuardError.ReadOnly { path: real_path }
     }
+    v.keep_before()
+    v.stamp(real_path)
     let _ = v.dirs.insert(real_path.clone())
     v.index_add_child(real_path)
 }
@@ -945,6 +969,8 @@ pub fn Vfs.mkdir(mut v: Vfs, abs_path: str, parents: bool) -> () fails { VfsErro
                     v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: cur })
                     fail VfsError.NotFound { path: abs_path.clone() }
                 }
+                v.keep_before()
+                v.stamp(cur)
                 let _ = v.dirs.insert(cur.clone())
                 v.index_add_child_pair(parent, seg)
             }
@@ -959,6 +985,8 @@ pub fn Vfs.mkdir(mut v: Vfs, abs_path: str, parents: bool) -> () fails { VfsErro
         v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path })
         fail VfsError.NotFound { path: abs_path.clone() }
     }
+    v.keep_before()
+    v.stamp(real_path)
     let _ = v.dirs.insert(real_path.clone())
     v.index_add_child(real_path)
 }
@@ -977,6 +1005,7 @@ pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, opts: RemoveOptions) -> () 
             v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
             fail VfsGuardError.ReadOnly { path: real_path }
         }
+        v.keep_before()
         let _ = v.symlinks.remove(real_path)
         v.index_remove_child(real_path)
         return
@@ -1003,6 +1032,7 @@ pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, opts: RemoveOptions) -> () 
             v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
             fail VfsGuardError.ReadOnly { path: real_path }
         }
+        v.keep_before()
         let blocked_ro: Option<str> = .None
         let files_to_rm: Vec<str> = []
         let links_to_rm: Vec<str> = []

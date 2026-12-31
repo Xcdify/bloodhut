@@ -1,0 +1,13 @@
+# Stage 1: a small Debian on the empty disk $DISK, made by an Alpine machine that is thrown away. macOS can't write such
+# a disk itself.
+set timeout 600
+source [file join [file dirname [info script]] expect.tcl]
+spawn ./out/mitosis run out/vmlinuz out/initrd.gz --cpus 4 --disk $env(DISK) --net
+expect "mitosis# "
+cmd "apk add -q --no-progress e2fsprogs debootstrap debian-archive-keyring xz tar perl"
+cmd "mkfs.ext4 -q -E lazy_itable_init=0 /dev/vda && mount -t ext4 /dev/vda /mnt"
+cmd "debootstrap --variant=minbase --include=ca-certificates bookworm /mnt http://deb.debian.org/debian > /tmp/deb.log 2>&1 || (tail -20 /tmp/deb.log; false)"
+cmd "sync && umount /mnt"
+send "exit\r"
+expect eof
+exit [lindex [wait] 3]

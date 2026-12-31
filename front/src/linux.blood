@@ -1,0 +1,197 @@
+namespace bloodhut
+
+// Real Linux: virtual machines, made by Mitosis. This talks to its server over a socket that only this user can open.
+
+pub struct Trouble { why: str }
+
+pub fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
+
+/// The snapshot that every machine is a copy of.
+pub const BASE: str = "hut"
+
+@derive(std.Json)
+priv struct Machine { id: str, memory_bytes: u64 = 0 }
+
+@derive(std.Json)
+priv struct Machines { machines: Vec<Machine> }
+
+@derive(std.Json)
+priv struct Complaint { error: str = "" }
+
+@derive(std.Json)
+priv struct Birth { from: str, count: u64, internet: bool, memory_mb: u64 = 0 }
+
+@derive(std.Json)
+priv struct Copies { count: u64 }
+
+@derive(std.Json)
+priv struct Named { name: str }
+
+@derive(std.Json)
+priv struct Order { cmd: Vec<str>, env: Vec<str>, cwd: str, stdin: str, timeout_ms: u64 }
+
+@derive(std.Json)
+pub struct Ran {
+    exit_code: i64
+    timed_out: bool = false
+    stdout: str = ""
+    stderr: str = ""
+    truncated: bool = false
+}
+
+/// Where the machine server listens.
+pub shareable service Where { fn socket() -> str }
+
+pub layer Where.At(move path: str): Where { fn socket() -> str { path.clone() } }
+
+/// The machine server.
+pub struct Linux { socket: str }
+
+pub fn linux() -> Linux needs { Where } { Linux { socket: Where.socket() } }
+
+/// One request to the machine server: its status and its answer.
+priv fn Linux.call(l: Linux, method: str, path: str, body: [u8]) -> (u64, Vec<u8>) needs { std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let fd = std.sys.Unix.connect(l.socket) ?? fail trouble("The machines can't be reached.")
+    defer std.sys.Net.close_quiet(move fd)
+    let out = std.bytes.Bytes.with_capacity(256 + body.len())
+    out.push_str("$method /v1$path HTTP/1.1\r\nHost: m\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n")
+    out.push_bytes(body)
+    std.sys.Net.send(fd, out) ?? fail trouble("The machines stopped listening.")
+    let got = std.bytes.Bytes.with_capacity(4096)
+    let head: u64 = 0
+    let length: Option<u64> = .None
+    let chunked = false
+    while true {
+        if head == 0 {
+            let end = std.bytes.find(got, 0, got.len(), b"\r\n\r\n")
+            if end < got.len() {
+                head = end + 4
+                for line in std.text.from_utf8_lossy(got.view_range(0, end)).split("\r\n") {
+                    let low = std.text.ascii_lower_str(line)
+                    if low.starts_with("content-length:") { length = .Some(std.num.parse_u64(low[15..].trim()) ?? 0) }
+                    if low.starts_with("transfer-encoding:") && low.contains("chunked") { chunked = true }
+                }
+            }
+        }
+        if head > 0 {
+            if length is .Some(n) && got.len() >= head + n { break }
+            if chunked && got.len() >= head + 5 && std.bytes.ends_with(got, b"0\r\n\r\n") { break }
+        }
+        if (std.sys.Net.recv_upto(fd, mut got, 1 << 20) ?? 0) == 0 { break }
+    }
+    if head == 0 { fail trouble("The machines gave no answer.") }
+    let status = std.num.parse_u64(std.text.from_utf8_lossy(got.view_range(9, 12))) ?? 0
+    let data = if chunked { unchunk(got.view_range(head, got.len())) } else { got.view_range(head, got.len()).to_vec() }
+    (status, data)
+}
+
+priv fn unchunk(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let size: u64 = 0
+        for c in d[at..end] {
+            let v: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { break }
+            size = size * 16 + v
+        }
+        if size == 0 || end + 1 + size > d.len() { break }
+        out.push_bytes(d[end + 1..end + 1 + size])
+        at = end + 1 + size + 2
+    }
+    out
+}
+
+/// The same, but anything other than success is trouble.
+priv fn Linux.ask(l: Linux, method: str, path: str, body: [u8]) -> Vec<u8> needs { std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let (status, data) = l.call(method, path, body)?
+    if status >= 200 && status < 300 { return data }
+    let said = std.json.decode_bytes<Complaint>(data) ?? Complaint {}
+    fail trouble(if said.error.len() > 0 { said.error } else { "The machines answered with $status." })
+}
+
+pub fn Linux.ready(l: Linux) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let r = try l.ask("GET", "/health", [])
+    r is .Ok(_)
+}
+
+pub fn Linux.has_snapshot(l: Linux, name: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let r = try l.ask("GET", "/snapshots/$name", [])
+    r is .Ok(_)
+}
+
+/// Starts machines from a snapshot. Their memory is a copy that only takes room where it changes.
+pub fn Linux.make(l: Linux, from: str, count: u64, internet: bool, memory_mb: u64) -> Vec<str> needs { std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let r = l.ask("POST", "/machines", std.bytes.of_str(std.json.encode(Birth { from: from.clone(), count, internet, memory_mb })))?
+    let m = std.json.decode_bytes<Machines>(r) ?? fail trouble("The machines gave an answer I don't know.")
+    [x.id.clone() for x in m.machines]
+}
+
+/// Copies a machine while it runs, with its memory and its disk.
+pub fn Linux.fork_(l: Linux, id: str, count: u64) -> Vec<str> needs { std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let r = l.ask("POST", "/machines/$id/fork", std.bytes.of_str(std.json.encode(Copies { count })))?
+    let m = std.json.decode_bytes<Machines>(r) ?? fail trouble("The machines gave an answer I don't know.")
+    [x.id.clone() for x in m.machines]
+}
+
+pub fn Linux.end(l: Linux, id: str) needs { std.sys.Unix, std.sys.Net } fails { Trouble } { let _ = l.ask("DELETE", "/machines/$id", [])? }
+
+pub fn Linux.save(l: Linux, id: str, name: str) needs { std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let _ = l.ask("POST", "/machines/$id/snapshot", std.bytes.of_str(std.json.encode(Named { name: name.clone() })))?
+}
+
+pub fn Linux.forget(l: Linux, name: str) needs { std.sys.Unix, std.sys.Net } fails { Trouble } { let _ = l.ask("DELETE", "/snapshots/$name", [])? }
+
+pub fn Linux.memory(l: Linux, id: str) -> u64 needs { std.sys.Unix, std.sys.Net } {
+    let r = l.ask("GET", "/machines/$id", []) ?? return 0
+    (std.json.decode_bytes<Machine>(r) ?? return 0).memory_bytes
+}
+
+pub fn Linux.run(l: Linux, id: str, cmd: Vec<str>, env: Vec<str>, cwd: str, stdin: str, timeout_ms: u64) -> Ran needs { std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let o = Order { cmd: cmd.clone(), env: env.clone(), cwd: cwd.clone(), stdin: stdin.clone(), timeout_ms }
+    let r = l.ask("POST", "/machines/$id/exec", std.bytes.of_str(std.json.encode(o)))?
+    std.json.decode_bytes<Ran>(r) ?? fail trouble("The machine gave an answer I don't know.")
+}
+
+pub fn Linux.put(l: Linux, id: str, path: str, data: [u8]) needs { std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let _ = l.ask("PUT", "/machines/$id/files?path=${encoded(path)}", data)?
+}
+
+pub fn Linux.get(l: Linux, id: str, path: str) -> Option<Vec<u8>> needs { std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let (status, data) = l.call("GET", "/machines/$id/files?path=${encoded(path)}", [])?
+    if status == 200 { .Some(data) } else { .None }
+}
+
+/// A path as part of a link.
+pub fn encoded(path: str) -> str {
+    let out = ""
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '-' || c == '_' { out.push(path[i..i + 1]) } else { out.push("%${std.enc.hex_str([c])}") }
+    }
+    out
+}
+
+test "chunks" {
+    assert unchunk(b"3\r\nabc\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n").view_of() == b"abc0123456789abcdef".to_vec().view_of()
+    assert encoded("/a b/é") == "/a%20b/%c3%a9"
+}
+
+@derive(std.Json)
+priv struct Saved { id: str }
+
+@derive(std.Json)
+priv struct Snapshots { snapshots: Vec<Saved> }
+
+/// Every machine that there is.
+pub fn Linux.machines(l: Linux) -> Vec<str> needs { std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let r = l.ask("GET", "/machines", [])?
+    let m = std.json.decode_bytes<Machines>(r) ?? fail trouble("The machines gave an answer I don't know.")
+    [x.id.clone() for x in m.machines]
+}
+
+pub fn Linux.snapshots(l: Linux) -> Vec<str> needs { std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let r = l.ask("GET", "/snapshots", [])?
+    let m = std.json.decode_bytes<Snapshots>(r) ?? fail trouble("The machines gave an answer I don't know.")
+    [x.id.clone() for x in m.snapshots]
+}
