@@ -1,6 +1,6 @@
 #!/bin/sh
 # Gets what real Linux needs, once: Mitosis (a virtual machine monitor in Blood, MIT), a kernel and a Debian 12 disk with
-# Python, Node, git and gcc. Everything lands in vm/out. It takes about four minutes on an M1, most of it downloads.
+# Python, Node, git, gcc and Docker. Everything lands in vm/out. It takes about four minutes on an M1, most of it downloads.
 set -eu
 cd "$(dirname "$0")"
 OUT=$PWD/out; M=$OUT/mitosis-src; LOG=$OUT/log
@@ -35,7 +35,8 @@ if [ ! -f "$M/guest/dl/ext4/ext4.ko" ]; then
   rm -f "$M/out/alpine.disk"
 fi
 
-export NODE NODESUM
+DRIVERSUM=6d7a213d43840d95379fc57b8ff9eb23ad054029776cc3f95c9cae10e76aa3e9
+export NODE NODESUM DRIVERSUM
 if [ ! -f "$OUT/debian.base" ]; then
   echo "Installing Debian …"
   export DISK="$OUT/debian.new"
@@ -44,7 +45,7 @@ if [ ! -f "$OUT/debian.base" ]; then
   mv "$DISK" "$OUT/debian.base"
 fi
 if [ ! -f "$OUT/debian.disk" ]; then
-  echo "Installing Python, Node, git and gcc …"
+  echo "Installing Python, Node, git, gcc and Docker …"
   export DISK="$OUT/debian.new"
   cp -c "$OUT/debian.base" "$DISK"
   (cd "$M" && expect ../../tools.exp) > "$LOG/tools.log" 2>&1 < /dev/null || { tail -20 "$LOG/tools.log" >&2; exit 1; }

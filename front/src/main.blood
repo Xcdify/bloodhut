@@ -141,7 +141,7 @@ priv fn serve(o: Options) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, st
 priv fn prepare() needs { Where, std.sys.Unix, std.sys.Net } fails { Trouble } {
     let made = linux().make("base", 1, true, 2048)?
     let m = made.get_cloned(0) ?? fail trouble("Linux didn't boot. See machines.log.")
-    let warm = "hostname hut; mkdir -p /work && cd /work && python3 -c 'import json, re, os, sys, subprocess, urllib.request' && node -e 'require(\"fs\"); require(\"http\")' && git --version && npm --version && gcc --version && rg --version && jq --version && curl --version && ls -la / && rm -rf /tmp/* /root/.npm && sync"
+    let warm = "hostname hut; mount -t cgroup2 none /sys/fs/cgroup; modprobe -a overlay bridge veth br_netfilter nf_tables nft_chain_nat nft_compat xt_conntrack xt_MASQUERADE xt_addrtype; sysctl -qw net.ipv4.ip_forward=1; mkdir -p /work && cd /work && python3 -c 'import json, re, os, sys, subprocess, urllib.request' && node -e 'require(\"fs\"); require(\"http\")' && git --version && npm --version && gcc --version && rg --version && jq --version && curl --version && ls -la / && rm -rf /tmp/* /root/.npm && sync"
     let env = [e.clone() for e in HOME.to_vec()]
     let r = linux().run(m, ["bash", "-c", warm], env, "/", "", 120_000)?
     if r.exit_code != 0 { fail trouble("Preparing the machine failed: ${r.stderr}") }

@@ -110,4 +110,4 @@ if __name__ == '__main__':
     if what == 'list':
         L = [l.rstrip('\n') for l in open(os.path.join(os.path.dirname(__file__), 'agent.txt')) if l.strip() and not l.startswith('#')]
         r = random.Random(5); files = {f: text(r, False) for f in F}; files.update({'package.json': '{\n  "name": "app",\n  "version": "1.2.0",\n  "scripts": {"test": "jest", "build": "tsc"}\n}\n', 'src/index.ts': 'import { a } from "./a";\n// TODO: tidy\nexport function main() {\n  return a(1);\n}\n', 'src/a.ts': 'export const a = (n: number) => n + 1; // TODO\n', 'README.md': '# App\n\nRun `npm test`.\n'})
-        sys.exit(1 if go(((files, l.replace('\\n', '\n') if l.startswith('@') else l) for l in L), 'list') else 0)
+        sys.exit(1 if go(((files, l.replace('\\n', '\n') if '<<' in l and '<<<' not in l else l) for l in L), 'list') else 0)

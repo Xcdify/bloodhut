@@ -1,0 +1,114 @@
+# Commands as coding agents write them, one on a line. tests/same.py list runs them in the simulation and in Linux.
+ls
+ls src
+ls -1 | head -20
+pwd && ls
+cat package.json
+cat package.json | head -20
+cat README.md src/index.ts
+head -n 3 src/index.ts
+tail -n 2 src/index.ts
+sed -n '1,3p' src/index.ts
+sed -n '2p;4p' src/index.ts
+grep -n "TODO" src/index.ts
+grep -rn "TODO" src | sort
+grep -rn "TODO" --include="*.ts" . | sort | head -5
+grep -rln "export" src | sort
+grep -c "a" src/a.ts
+grep -n "export" src/*.ts
+grep -rn "nothing here" . || echo "no matches"
+grep -v "^#" README.md | grep -v "^$"
+find . -name "*.ts" | sort
+find . -name "*.ts" -not -path "./node_modules/*" | sort
+find . -type f | sort | head -10
+find . -type f -name "*.md" | wc -l
+find src -type f -exec wc -l {} + | sort
+wc -l src/*.ts
+cat src/*.ts | wc -l
+mkdir -p dist/assets && touch dist/assets/.keep && find dist | sort
+cp README.md docs.md && ls *.md
+mv docs.md notes.md && ls *.md
+rm -f notes.md && ls *.md
+echo "export const b = 2;" > src/b.ts && cat src/b.ts
+echo "export const c = 3;" >> src/b.ts; cat src/b.ts
+printf 'one\ntwo\n' > list.txt && wc -l < list.txt
+cat > src/new.ts <<'E'\nexport const x = `a ${1}`;\nE\ncat src/new.ts
+sed -i 's/TODO/DONE/g' src/index.ts && grep -n DONE src/index.ts
+sed -i '/TODO/d' src/a.ts; cat src/a.ts
+sed -i "s|./a|./b|" src/index.ts && head -1 src/index.ts
+sed 's/export //' src/a.ts
+jq -r .name package.json
+jq -r '.scripts | keys[]' package.json
+jq '.version' package.json
+jq -r '.scripts.test' package.json
+jq '.version = "1.3.0"' package.json > p.json && mv p.json package.json && jq -r .version package.json
+cat package.json | jq -r '.scripts | to_entries[] | "\(.key)=\(.value)"'
+awk '{print $1}' src/index.ts
+awk -F'"' '/version/ {print $4}' package.json
+awk 'NR>=2 && NR<=4' src/index.ts
+awk 'END{print NR}' src/index.ts
+awk '{n+=NF} END {print n}' README.md
+cut -d'"' -f2 package.json | head -3
+sort src/index.ts | uniq -c | sort -rn | head -3
+tr '[:lower:]' '[:upper:]' < README.md
+for f in src/*.ts; do echo "== $f"; head -1 "$f"; done
+for f in $(find src -name "*.ts" | sort); do wc -l < "$f"; done
+for i in 1 2 3; do echo "line $i"; done > out.txt; cat out.txt
+if [ -f package.json ]; then echo yes; else echo no; fi
+[ -d node_modules ] && echo installed || echo "not installed"
+test -s README.md && echo filled
+ls nope 2>/dev/null || echo missing
+cat nope.txt 2>/dev/null; echo "exit $?"
+cd src && ls && cd .. && pwd
+cd src; pwd; ls
+(cd src && ls); pwd
+x=$(grep -c export src/a.ts); echo "found $x"
+n=$(wc -l < src/index.ts); echo "$n lines"
+basename src/index.ts .ts; dirname src/index.ts
+echo "a,b,c" | tr ',' '\n' | sort -r
+echo "hello world" | sed 's/world/there/' | tr a-z A-Z
+seq 1 5 | paste -sd+ -
+echo $((3 * 7 + 1))
+a=5; b=7; echo $((a > b ? a : b))
+export FOO=bar; echo "$FOO"
+set -e; mkdir -p tmp; cd tmp; echo ok > r; cat r
+set -euo pipefail; grep -q name package.json && echo found
+find . -name "*.ts" | sort | xargs grep -l "export"
+find . -name "*.ts" | sort | xargs wc -l
+ls src | while read f; do echo "file: $f"; done
+while IFS= read -r line; do echo "> $line"; done < README.md
+grep -A1 "scripts" package.json
+grep -B1 -A2 "main" src/index.ts
+grep -E "import|export" src/index.ts
+grep -oE '"[a-z]+"' package.json | sort -u
+echo '{"a":[1,2,3]}' | jq '.a | length'
+echo "x" | tee -a log.txt; cat log.txt
+rm -rf dist && [ ! -d dist ] && echo gone
+cat README.md | tr -s ' ' '\n' | sort | uniq -c | sort -k1,1nr -k2 | head -5
+diff -q README.md package.json || echo differ
+md5sum README.md | cut -d' ' -f1
+sha256sum package.json
+base64 README.md
+echo aGVsbG8= | base64 -d
+head -c 20 README.md; echo
+ls -a | head -5
+ls -R src
+echo "$HOME $USER"
+case "$(jq -r .name package.json)" in app) echo "it is app";; *) echo other;; esac
+f() { grep -c "$1" "$2"; }; f a README.md; f TODO src/a.ts
+arr=(src/*.ts); echo "${#arr[@]} files, first ${arr[0]}"
+v=$(jq -r .version package.json); echo "${v%%.*} ${v#*.}"
+echo "done" >&2; echo ok
+true && echo a || echo b; false && echo a || echo b
+cat <<EOF2 > cfg.ini\n[main]\nname=$USER\nEOF2\ncat cfg.ini
+ls -la
+git status
+python3 -c "print(1+1)"
+date +%Y
+which bash
+npm --version
+ps aux | wc -l
+stat -c %s README.md
+du -sh .
+file README.md
+uname -s

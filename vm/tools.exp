@@ -1,7 +1,7 @@
 # Stage 2: boots the Debian of stage 1 and installs what people use.
 set timeout 900
 source [file join [file dirname [info script]] expect.tcl]
-set tools "curl wget git python3 python3-pip python3-venv gcc g++ libc6-dev make jq gawk ripgrep procps iproute2 iputils-ping sudo less file bc xxd unzip zip openssh-client sqlite3 patch bsdextrautils xz-utils"
+set tools "curl wget git python3 python3-pip python3-venv gcc g++ libc6-dev make jq gawk ripgrep procps iproute2 iputils-ping sudo less file bc xxd unzip zip openssh-client sqlite3 patch bsdextrautils xz-utils docker.io iptables kmod squashfs-tools"
 spawn ./out/mitosis run out/vmlinuz out/initrd.gz --cpus 4 --disk $env(DISK) --net
 expect "mitosis# "
 cmd "export DEBIAN_FRONTEND=noninteractive PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -14,8 +14,15 @@ cmd "tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 && rm -f /usr/
 cmd "printf '\[global\]\\nbreak-system-packages = true\\nroot-user-action = ignore\\n' > /etc/pip.conf"
 # Tells the front door in which folder a command ended. Bash reads this before `bash -c`, because BASH_ENV names it.
 cmd "printf 'unset BASH_ENV\\ntrap '\"'\"'printf \"\\\\036%%s\\\\036\" \"\$PWD\" >&2'\"'\"' EXIT\\n' > /etc/hut.sh && cat /etc/hut.sh"
+# Docker needs drivers that belong to this very kernel. Alpine keeps them in one archive.
+cmd "curl -fsSLo /tmp/drivers https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/netboot-3.25.1/modloop-virt && echo '$env(DRIVERSUM)  /tmp/drivers' | sha256sum -c -"
+cmd "unsquashfs -q -n -d /tmp/m /tmp/drivers > /dev/null && mkdir -p /lib/modules && cp -r /tmp/m/modules/\$(uname -r) /lib/modules/ && depmod 2> /dev/null; modinfo overlay | head -1"
+# The network card of these machines takes large packets, and Docker has to know that, or big answers get lost.
+cmd "mkdir -p /etc/docker && echo '{\"mtu\": 16384}' > /etc/docker/daemon.json && cat /etc/docker/daemon.json"
+# Docker starts when somebody asks for it first, so that it costs nothing until then.
+cmd "printf '#!/bin/sh\\nif \[ ! -S /var/run/docker.sock \]; then\\n  setsid dockerd > /var/log/dockerd.log 2>&1 < /dev/null &\\n  for i in \$(seq 1 200); do \[ -S /var/run/docker.sock \] && /usr/bin/docker info > /dev/null 2>&1 && break; sleep 0.05; done\\nfi\\nexec /usr/bin/docker \"\$@\"\\n' > /usr/local/bin/docker && chmod +x /usr/local/bin/docker && cat /usr/local/bin/docker"
 cmd "echo hut > /etc/hostname && printf '127.0.0.1 localhost hut\\n' > /etc/hosts && mkdir -p /work"
-cmd "python3 --version && node --version && npm --version && git --version && gcc --version | head -1 && bash --version | head -1"
+cmd "python3 --version && node --version && npm --version && git --version && gcc --version | head -1 && /usr/bin/docker --version && bash --version | head -1"
 cmd "rm -rf /var/cache/apt/archives/*.deb /tmp/* && df -h / && sync"
 # This Debian has no poweroff of its own.
 send "echo o > /proc/sysrq-trigger\r"

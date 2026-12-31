@@ -288,7 +288,7 @@ fn ShellState.unsure(st: ShellState, name: str, args: Vec<str>, stdin: str) -> O
                 let c = a.byte(j)
                 j += 1
                 if has(k.flags, c) { continue }
-                if !has(k.values, c) { return .Some("$name ${a[..j]}") }
+                if !has(k.values, c) { return .Some(if c < 128 { "$name -${std.text.from_utf8_lossy([c])}" } else { "$name with a strange option" }) }
                 if j == a.len() { i += 1 }
                 if c == 'e' { texts = 0 }
                 break
@@ -503,11 +503,12 @@ priv fn awk_writes(p: str) -> bool {
     let printing = false
     let deep: i64 = 0
     let i: u64 = 0
+    let bytes: [u8] = p
     while i < p.len() {
         let c = p.byte(i)
         if quoted {
             if c == '\\' { i += 1 } else if c == '"' { quoted = false }
-        } else if c == '"' { quoted = true } else if c == ';' || c == '}' || c == '\n' { printing = false } else if c == '(' { deep += 1 } else if c == ')' { deep -= 1 } else if p[i..].starts_with("print") { printing = true } else if printing && deep == 0 && c == '>' { return true } else if c == '|' {
+        } else if c == '"' { quoted = true } else if c == ';' || c == '}' || c == '\n' { printing = false } else if c == '(' { deep += 1 } else if c == ')' { deep -= 1 } else if c == 'p' && std.bytes.starts_with(bytes[i..], "print") { printing = true } else if printing && deep == 0 && c == '>' { return true } else if c == '|' {
             if i + 1 < p.len() && p.byte(i + 1) == '|' { i += 1 } else { return true }
         }
         i += 1
