@@ -8,6 +8,9 @@ Docker keeps them apart, not as Apple's one machine per container does.
   container system start|stop              the machine server; its state is in $HUT_CONTAINERS (~/.bloodhut/c)
   container image load FILE | pull REF     into the saved moment that all machines are copies of
   container image list|inspect
+  container network save NET NAME          keeps a network with its running containers, their memory and their files
+  container network create --from NAME NET a copy of that, in a few seconds. A container NET0-x is called NET-x in it
+  container network forget NAME            a saved network holds every secret that was in its memory
   container network create|list|rm,  run -d, exec, inspect, list, stop, start, rm, logs
 HUT_CONTAINERS_MB (12288) is the most memory one machine may use, HUT_CONTAINERS_DISK_GB (40) its disk, both from the first image on.
 """
@@ -16,7 +19,7 @@ from pathlib import Path
 
 HOME = Path(os.environ.get("HUT_CONTAINERS") or Path.home() / ".bloodhut/c")
 KIT = Path(__file__).resolve().parents[1] / "vm/out"
-SOCK, NETS, IMAGES = HOME / "machines/api.sock", HOME / "nets", HOME / "images.json"
+SOCK, NETS, SAVED, IMAGES = HOME / "machines/api.sock", HOME / "nets", HOME / "saved", HOME / "images.json"
 DOCKER = "/usr/bin/docker"  # /usr/local/bin/docker would first look whether Docker runs
 BOOT = """set -e
 mount -o remount,barrier=0,commit=600 /; resize2fs /dev/vda 2>&1 | tail -1
@@ -140,7 +143,12 @@ def stream(vm, cmd, stdin=None):
 
 
 def nets():
-    return {p.name: p.read_text() for p in sorted(NETS.glob("*"))} if NETS.is_dir() else {}
+    return {p.name: p.read_text().split()[0] for p in sorted(NETS.glob("*"))} if NETS.is_dir() else {}
+
+
+def inside(net):
+    """What Docker calls this network: in a copy it has the name of the first one."""
+    return ((NETS / net).read_text().split() + [net])[1] if (NETS / net).exists() else net
 
 
 def vm_of(name):
@@ -165,10 +173,43 @@ def images():
     return json.loads(IMAGES.read_text()) if IMAGES.exists() else []
 
 
+def network_save(net, name):
+    vm = nets().get(net)
+    if not vm or not re.fullmatch(r"[a-z0-9-]+", name):
+        raise Wrong(f"network not found: {net}" if not vm else "a name is made of a-z, 0-9 and -")
+    sh(vm, "sync; echo 1 > /proc/sys/vm/drop_caches")
+    ask("POST", f"/machines/{vm}/snapshot", {"name": f"net-{name}"}).read()
+    SAVED.mkdir(exist_ok=True)
+    (SAVED / name).write_text(f"{net} {inside(net)}")
+    print(name)
+
+
+def network_copy(name, net):
+    if not (SAVED / name).exists():
+        raise Wrong(f"no network was saved as {name}")
+    was, docker_name = (SAVED / name).read_text().split()
+    vm = json.loads(ask("POST", "/machines", {"from": f"net-{name}", "count": 1, "internet": True}).read())["machines"][0]["id"]
+    try:
+        sh(vm, f"for n in $({DOCKER} ps -a --format '{{{{.Names}}}}'); do case $n in {was}-*) {DOCKER} rename $n {shlex.quote(net)}-${{n#{was}-}} & esac; done; wait")
+    except Wrong:
+        ask("DELETE", f"/machines/{vm}")
+        raise
+    NETS.mkdir(parents=True, exist_ok=True)
+    (NETS / net).write_text(f"{vm} {docker_name}")
+    print(net)
+
+
+def network_forget(name):
+    ask("DELETE", f"/snapshots/net-{name}")
+    (SAVED / name).unlink(missing_ok=True)
+
+
 def network_create(args):
     net = args[-1]
     if net in nets():
         raise Wrong(f"network {net} already exists")
+    if "--from" in args:
+        return network_copy(args[args.index("--from") + 1], net)
     if not images():
         raise Wrong("there are no images yet: container image load FILE")
     vm = json.loads(ask("POST", "/machines", {"from": images()[0]["snapshot"], "count": 1, "internet": True}).read())["machines"][0]["id"]
@@ -200,6 +241,10 @@ def network(args):
         network_create(rest)
     elif what in ("rm", "delete"):
         network_rm(rest)
+    elif what == "save":
+        network_save(*rest)
+    elif what == "forget":
+        network_forget(*rest)
     elif what in ("list", "ls"):
         print(json.dumps([{"id": n} for n in nets()]) if "json" in rest else "\n".join(nets()))
     else:
@@ -244,10 +289,11 @@ def run(args):
         for v in vs:
             if k != "detach":
                 opts += [f"--{k}", str(min(float(v), most)) if k == "cpus" else v]
-    first = "bridge" if "default" in wanted else net
+    within = inside(net)
+    first = "bridge" if "default" in wanted else within
     cid = docker(vm, "create", *opts, "--network", first, *rest).strip()
-    if first != net and own:
-        docker(vm, "network", "connect", net, cid)
+    if first != within and own:
+        docker(vm, "network", "connect", within, cid)
     docker(vm, "start", cid)
     print(o.get("name", [cid])[0])
 
@@ -264,22 +310,23 @@ def exec_(args):
     return code
 
 
-def shape(c):
-    """A container as Apple's command describes it."""
-    att = [{"network": "default" if n == "bridge" else n, "ipv4Address": f"{a['IPAddress']}/{a['IPPrefixLen']}"}
+def shape(c, net=""):
+    """A container on the network `net` as Apple's command describes it."""
+    known = {"bridge": "default", inside(net): net}
+    att = [{"network": known.get(n, n), "ipv4Address": f"{a['IPAddress']}/{a['IPPrefixLen']}"}
            for n, a in c["NetworkSettings"]["Networks"].items() if a["IPAddress"]]
     lab, host = c["Config"]["Labels"], c["HostConfig"]
     return {"id": c["Name"][1:], "configuration": {"id": c["Name"][1:], "image": {"reference": lab.get("hut.image", "")},
-            "networks": [{"network": "default" if n == "bridge" else n} for n in c["NetworkSettings"]["Networks"]],
+            "networks": [{"network": known.get(n, n)} for n in c["NetworkSettings"]["Networks"]],
             "resources": {"cpus": int(float(lab.get("hut.cpus", "0"))), "memoryInBytes": host["Memory"]}},
             "status": {"state": "running" if c["State"]["Running"] else "stopped", "startedDate": c["State"]["StartedAt"], "networks": att}}
 
 
 def all_containers():
     out = []
-    for vm in nets().values():
+    for net, vm in nets().items():
         if ids := docker(vm, "ps", "-aq").split():
-            out += [shape(c) for c in json.loads(docker(vm, "container", "inspect", *ids))]
+            out += [shape(c, net) for c in json.loads(docker(vm, "container", "inspect", *ids))]
     return out
 
 
@@ -382,7 +429,9 @@ def system(args):
 
 
 def inspect(args):
-    print(json.dumps([shape(json.loads(docker(vm_of(n), "container", "inspect", n))[0]) for n in args]))
+    found = [(vm_of(n), n) for n in args]
+    names = {vm: net for net, vm in nets().items()}
+    print(json.dumps([shape(json.loads(docker(vm, "container", "inspect", n))[0], names[vm]) for vm, n in found]))
 
 
 COMMANDS = {"system": system, "network": network, "image": image, "run": run, "exec": exec_, "inspect": inspect, "list": list_, "ls": list_,

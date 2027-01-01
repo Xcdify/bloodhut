@@ -87,6 +87,16 @@ container exec -i lab-db psql -U postgres -c 'select 1'
 
 There is one machine for each network, with Docker in it. `python3 tests/container.py` tests it, and `python3 tests/container.py container` asks Apple's own the same.
 
+A network with everything that runs in it can be saved once and copied many times:
+
+```sh
+container network save lab ready              # takes some seconds, and holds every secret that was in its memory
+container network create --from ready lab2    # the same containers, running, as lab2-db and so on
+container network forget ready
+```
+
+The copies have the same addresses, passwords and keys as the first one, each in a machine of its own.
+
 - **Containers of one network share a kernel.** Apple gives each container a machine of its own. Here Docker alone keeps them apart, so don't put a secret beside a program that you don't trust.
 - A quiet machine lets go of the files that Linux keeps in memory, so that the Mac gets that memory back. It takes up to half a minute.
 - If `container exec` is killed, its program ends too, also when it says nothing. Apple's lets it live on.

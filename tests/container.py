@@ -81,6 +81,28 @@ class Same(unittest.TestCase):
         self.assertEqual((mine["status"]["state"], mine["configuration"]["resources"]), ("running", {**mine["configuration"]["resources"], "cpus": 2, "memoryInBytes": 1 << 30}))
         self.assertTrue(mine["configuration"]["image"]["reference"].endswith("postgres:18"))
 
+    @unittest.skipIf(C == "container", "Apple's own has no copies")
+    def test_a_saved_network_comes_back_as_it_was(self):
+        new = f"{NET}x"
+        c("exec", B, "sh", "-c", "echo before > /tmp/f; nohup setsid sleep 999 >/dev/null 2>&1 </dev/null &")
+        c("network", "save", NET, NET)
+        try:
+            t = time.monotonic(); c("network", "create", "--from", NET, new); took = time.monotonic() - t
+            b = f"{new}-b"
+            c("exec", b, "sh", "-c", "echo after > /tmp/f")
+            self.assertEqual((c("exec", B, "cat", "/tmp/f").stdout, c("exec", b, "cat", "/tmp/f").stdout), (b"before\n", b"after\n"))
+            self.assertIn(b"999", c("exec", b, "sh", "-c", "cat /proc/[0-9]*/cmdline | tr '\\0' ' '").stdout)
+            att = json.loads(c("inspect", b).stdout)[0]["status"]["networks"]
+            self.assertEqual([a["network"] for a in att], [new])
+            self.assertEqual(c("exec", b, "sh", "-c", REACH.format("1.1.1.1", 443)).stdout, b"closed\n")
+            c("run", "-d", "--name", f"{new}-late", "--network", new, IMAGE, "sleep", "infinity")
+            self.assertEqual(c("exec", f"{new}-late", "sh", "-c", REACH.format(att[0]["ipv4Address"].split("/")[0], 1)).stdout, b"closed\n")
+            self.assertLess(took, 5)
+        finally:
+            for x in "a", "b", "proxy", "late":
+                c("rm", "-f", f"{new}-{x}", check=False)
+            c("network", "rm", new, check=False); c("network", "forget", NET)
+
     def test_an_image_has_an_id(self):
         self.assertEqual(len(json.loads(c("image", "inspect", IMAGE).stdout)[0]["id"]), 64)
 
