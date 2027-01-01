@@ -71,6 +71,27 @@ Hosted sandboxes, measured over the internet by others: boat takes 1.1 s and Age
 - A copy of a hut has the programs that run in the background, but not the command that is still running at that moment.
 - `find` and `grep -r` list files by name in the simulation. Linux lists them in the order of its disk, which can be any order.
 
+## As Apple's `container` (this fork)
+
+`compat/container` takes the commands of Apple's `container`, so a tool that calls it can use Mitosis machines without a change. It uses the machine server directly, not the front door above.
+
+```sh
+vm/setup.sh                                   # once
+export PATH="$PWD/compat:$PATH"
+container system start
+container image pull postgres:18              # or: image load FILE, from Apple's `container image save -o FILE`
+container network create --internal lab
+container run -d --name lab-db --network lab -e POSTGRES_PASSWORD=x postgres:18
+container exec -i lab-db psql -U postgres -c 'select 1'
+```
+
+There is one machine for each network, with Docker in it. `python3 tests/container.py` tests it, and `python3 tests/container.py container` asks Apple's own the same.
+
+- **Containers of one network share a kernel.** Apple gives each container a machine of its own. Here Docker alone keeps them apart, so don't put a secret beside a program that you don't trust.
+- A quiet machine lets go of the files that Linux keeps in memory, so that the Mac gets that memory back. It takes up to half a minute.
+- If `container exec` is killed, its program ends too, also when it says nothing. Apple's lets it live on.
+- There is no `build`, `stats`, `cp`, `-p` or `-v`. All machines have four processors. A clock that one container changes changes for its neighbours.
+
 ## Where it comes from
 
 The simulated shell is [bloodkit](https://github.com/ilyasakin/bloodkit) by İlyas Akın, with changes; `git log vendor/bloodkit` has them, and `strict.blood` is the largest. The machines are [Mitosis](https://github.com/jackoregankenny/mitosis) by [jackoregankenny](https://github.com/jackoregankenny), unchanged. Both are MIT. The idea of several levels under one agent is from Cloudflare's [Project Think](https://blog.cloudflare.com/project-think/). See [THIRD-PARTY.md](THIRD-PARTY.md).

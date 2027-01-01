@@ -1,0 +1,404 @@
+#!/usr/bin/env -S python3 -E
+"""Apple's `container` command on Mitosis machines: put this folder first in PATH.
+
+One machine per network, with Docker in it. So a group of containers on a private network shares one Linux, starts as a copy
+of one saved moment, and gives back the memory that it frees. Containers of one network share a kernel: they are kept apart as
+Docker keeps them apart, not as Apple's one machine per container does.
+
+  container system start|stop              the machine server; its state is in $HUT_CONTAINERS (~/.bloodhut/c)
+  container image load FILE | pull REF     into the saved moment that all machines are copies of
+  container image list|inspect
+  container network create|list|rm,  run -d, exec, inspect, list, stop, start, rm, logs
+HUT_CONTAINERS_MB (12288) is the most memory one machine may use, HUT_CONTAINERS_DISK_GB (40) its disk, both from the first image on.
+"""
+import base64, http.client, json, os, re, shlex, shutil, socket, subprocess, sys, time, urllib.parse, uuid
+from pathlib import Path
+
+HOME = Path(os.environ.get("HUT_CONTAINERS") or Path.home() / ".bloodhut/c")
+KIT = Path(__file__).resolve().parents[1] / "vm/out"
+SOCK, NETS, IMAGES = HOME / "machines/api.sock", HOME / "nets", HOME / "images.json"
+DOCKER = "/usr/bin/docker"  # /usr/local/bin/docker would first look whether Docker runs
+BOOT = """set -e
+mount -o remount,barrier=0,commit=600 /; resize2fs /dev/vda 2>&1 | tail -1
+mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true
+modprobe -a overlay bridge veth br_netfilter nf_tables nft_chain_nat nft_compat xt_conntrack xt_MASQUERADE xt_addrtype
+sysctl -qw net.ipv4.ip_forward=1
+command -v skopeo >/dev/null || { apt-get -qq update && apt-get -qq install -y --no-install-recommends skopeo; } >/tmp/apt.log 2>&1
+docker info >/dev/null"""
+# Linux keeps every file it read in memory, and only free memory goes back to the Mac. So a quiet machine lets go of them.
+SAVER = r'''busy() { awk '/^cpu /{print $2+$3+$4+$7+$8, $2+$3+$4+$5+$6+$7+$8}' /proc/stat; }
+set -- $(busy)
+while sleep 8; do
+  b=$1 a=$2; set -- $(busy)
+  cached=$(awk '/^Cached/{print $2}' /proc/meminfo)
+  if [ $((($1-b)*20)) -lt $(($2-a)) ] && [ "$cached" -gt 400000 ]; then sync; echo 1 > /proc/sys/vm/drop_caches; fi
+done
+'''
+# Ends the program of an exec whose caller is gone, and what runs in its session. A server that has a session of its own stays.
+END = r'''import os, signal, sys
+tag, seen = b"HUT_EXEC=" + sys.argv[1].encode(), {}
+for p in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        if tag in open(f"/proc/{p}/environ", "rb").read().split(b"\0"):
+            f = open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()
+            seen[int(p)] = (int(f[1]), int(f[3]))
+    except OSError: pass
+first = {s for parent, s in seen.values() if parent not in seen and s in seen}
+first = {min(first)} if first else set()
+for p, (_, s) in seen.items():
+    if s in first: os.kill(p, signal.SIGKILL)
+'''
+# Runs in the machine. Output goes through here as text, because the machine server's answers can't hold every byte.
+PUMP = r'''import base64, os, selectors, subprocess, sys
+stdin = open(sys.argv[1], "rb") if sys.argv[1] else subprocess.DEVNULL
+p = subprocess.Popen(sys.argv[2:], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+if sys.argv[1]: os.unlink(sys.argv[1])
+s = selectors.DefaultSelector(); s.register(p.stdout, 1, b"o"); s.register(p.stderr, 1, b"e")
+while s.get_map():
+    for k, _ in s.select():
+        d = os.read(k.fd, 49152)
+        if d: os.write(1, k.data + base64.b64encode(d) + b"\n")
+        else: s.unregister(k.fileobj)
+sys.exit(p.wait())
+'''
+
+
+class Wrong(Exception):
+    pass
+
+
+class Unix(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(str(SOCK))
+
+
+def ask(method, path, body=None):
+    c = Unix("m")
+    try:
+        c.request(method, "/v1" + path, json.dumps(body) if isinstance(body, dict) else body)
+    except OSError:
+        raise Wrong("the machine server doesn't run: container system start") from None
+    r = c.getresponse()
+    if r.status >= 300:
+        raise Wrong(r.read().decode(errors="replace").strip())
+    return r
+
+
+def sh(vm, script, timeout_s=600):
+    r = json.loads(ask("POST", f"/machines/{vm}/exec", {"cmd": ["bash", "-c", script], "timeout_ms": timeout_s * 1000}).read())
+    if r["exit_code"]:
+        raise Wrong((r["stderr"] or r["stdout"]).strip()[-2000:] or f"exit {r['exit_code']}")
+    return r["stdout"]
+
+
+def docker(vm, *args):
+    return sh(vm, shlex.join([DOCKER, *args]))
+
+
+def put(vm, path, data):
+    ask("PUT", f"/machines/{vm}/files?path={urllib.parse.quote(path)}&mode=600", data).read()
+
+
+def watch(vm, tag):
+    """A second process that ends the program in the machine if this one is killed, even by kill -9. Say b"done" to it."""
+    there, here = os.pipe()
+    if os.fork():
+        os.close(there)
+        return here
+    os.close(here)
+    os.setsid()
+    nothing = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(nothing, fd)  # or the caller would wait for the end of our output
+    try:
+        if not os.read(there, 8):
+            sh(vm, f"python3 /usr/local/lib/end.py {tag}", 30)
+    finally:
+        os._exit(0)
+
+
+def stream(vm, cmd, stdin=None):
+    """Runs `cmd` and passes its output on as it comes. Gives its exit code."""
+    given = ""
+    if stdin is not None:
+        given = f"/var/tmp/in-{uuid.uuid4().hex}"
+        put(vm, given, stdin)
+    r, code, rest = ask("POST", f"/machines/{vm}/exec", {"cmd": ["python3", "/usr/local/lib/pump.py", given, *cmd], "stream": True}), 1, ""
+    while line := r.readline():
+        m = json.loads(line)
+        if "exit_code" in m:
+            code = m["exit_code"] if not m.get("signal") else 128 + m["signal"]
+        if m.get("stderr"):
+            sys.stderr.write(m["stderr"])
+        *whole, rest = (rest + m.get("stdout", "")).split("\n")
+        for w in whole:
+            out = sys.stdout.buffer if w[0] == "o" else sys.stderr.buffer
+            out.write(base64.b64decode(w[1:]))
+            out.flush()
+    return code
+
+
+def nets():
+    return {p.name: p.read_text() for p in sorted(NETS.glob("*"))} if NETS.is_dir() else {}
+
+
+def vm_of(name):
+    """The machine with this container. Names usually begin with the network's, so that one is asked first."""
+    for net, vm in sorted(nets().items(), key=lambda n: not name.startswith(n[0])):
+        try:
+            docker(vm, "container", "inspect", "-f", "x", name)
+            return vm
+        except Wrong:
+            continue
+    raise Wrong(f"container not found: {name}")
+
+
+def full(ref):
+    parts = ref.split("/")
+    if len(parts) == 1 or not re.search(r"[.:]|^localhost$", parts[0]):
+        parts = ["docker.io", *(["library"] if len(parts) == 1 else []), *parts]
+    return "/".join(parts) + ("" if re.search(r"[:@]", parts[-1]) else ":latest")
+
+
+def images():
+    return json.loads(IMAGES.read_text()) if IMAGES.exists() else []
+
+
+def network_create(args):
+    net = args[-1]
+    if net in nets():
+        raise Wrong(f"network {net} already exists")
+    if not images():
+        raise Wrong("there are no images yet: container image load FILE")
+    vm = json.loads(ask("POST", "/machines", {"from": images()[0]["snapshot"], "count": 1, "internet": True}).read())["machines"][0]["id"]
+    try:
+        docker(vm, "network", "create", *(["--internal"] if "--internal" in args else []), net)
+    except Wrong:
+        ask("DELETE", f"/machines/{vm}")
+        raise
+    NETS.mkdir(parents=True, exist_ok=True)
+    (NETS / net).write_text(vm)
+    print(net)
+
+
+def network_rm(args):
+    for net in args:
+        vm = nets().get(net)
+        if not vm:
+            raise Wrong(f"network not found: {net}")
+        if docker(vm, "ps", "-aq").strip():
+            raise Wrong(f"network {net} is in use")
+        ask("DELETE", f"/machines/{vm}")
+        (NETS / net).unlink()
+        print(net)
+
+
+def network(args):
+    what, rest = args[0], args[1:]
+    if what == "create":
+        network_create(rest)
+    elif what in ("rm", "delete"):
+        network_rm(rest)
+    elif what in ("list", "ls"):
+        print(json.dumps([{"id": n} for n in nets()]) if "json" in rest else "\n".join(nets()))
+    else:
+        raise Wrong(f"network {what} isn't there")
+
+
+def options(args, flags, values):
+    """Splits `args` at the first word that is no option: ({option: [values]}, the rest)."""
+    got, i = {}, 0
+    while i < len(args) and args[i].startswith("-"):
+        a = args[i]
+        if a in flags:
+            got.setdefault(flags[a], []).append("")
+            i += 1
+        elif a in values and i + 1 < len(args):
+            got.setdefault(values[a], []).append(args[i + 1])
+            i += 2
+        else:
+            raise Wrong(f"option {a} isn't there")
+    return got, args[i:]
+
+
+RUN = {"--name": "name", "--network": "net", "-c": "cpus", "--cpus": "cpus", "-m": "memory", "--memory": "memory", "-e": "env", "--env": "env",
+       "--cap-add": "cap-add", "-u": "user", "--user": "user", "-w": "workdir", "--workdir": "workdir", "--entrypoint": "entrypoint"}
+
+
+def run(args):
+    o, rest = options(args, {"-d": "detach", "--detach": "detach"}, RUN)
+    if "detach" not in o:
+        raise Wrong("only run -d is there")
+    wanted = o.pop("net", ["default"])
+    own = [n for n in wanted if n != "default"]
+    if len(own) > 1:
+        raise Wrong("a container can be on one network of its own, besides the default one")
+    net = own[0] if own else "default"
+    if net == "default" and net not in nets():
+        network_create(["default"])
+    vm = nets().get(net) or sys.exit(f"Error: network not found: {net}")
+    most = int(docker(vm, "info", "-f", "{{.NCPU}}"))
+    opts = ["--label", f"hut.image={full(rest[0])}", "--label", f"hut.cpus={o.get('cpus', ['4'])[0]}"]
+    for k, vs in o.items():
+        for v in vs:
+            if k != "detach":
+                opts += [f"--{k}", str(min(float(v), most)) if k == "cpus" else v]
+    first = "bridge" if "default" in wanted else net
+    cid = docker(vm, "create", *opts, "--network", first, *rest).strip()
+    if first != net and own:
+        docker(vm, "network", "connect", net, cid)
+    docker(vm, "start", cid)
+    print(o.get("name", [cid])[0])
+
+
+def exec_(args):
+    o, rest = options(args, {"-i": "interactive", "--interactive": "interactive"},
+                      {k: RUN[k] for k in ("-e", "--env", "-u", "--user", "-w", "--workdir")})
+    opts = [x for k, vs in o.items() for v in vs for x in ([f"--{k}", v] if v else [f"--{k}"])]
+    given = sys.stdin.buffer.read() if "interactive" in o else None
+    vm, tag = vm_of(rest[0]), uuid.uuid4().hex
+    done = watch(vm, tag)
+    code = stream(vm, [DOCKER, "exec", "-e", f"HUT_EXEC={tag}", *opts, *rest], given)
+    os.write(done, b"done")
+    return code
+
+
+def shape(c):
+    """A container as Apple's command describes it."""
+    att = [{"network": "default" if n == "bridge" else n, "ipv4Address": f"{a['IPAddress']}/{a['IPPrefixLen']}"}
+           for n, a in c["NetworkSettings"]["Networks"].items() if a["IPAddress"]]
+    lab, host = c["Config"]["Labels"], c["HostConfig"]
+    return {"id": c["Name"][1:], "configuration": {"id": c["Name"][1:], "image": {"reference": lab.get("hut.image", "")},
+            "networks": [{"network": "default" if n == "bridge" else n} for n in c["NetworkSettings"]["Networks"]],
+            "resources": {"cpus": int(float(lab.get("hut.cpus", "0"))), "memoryInBytes": host["Memory"]}},
+            "status": {"state": "running" if c["State"]["Running"] else "stopped", "startedDate": c["State"]["StartedAt"], "networks": att}}
+
+
+def all_containers():
+    out = []
+    for vm in nets().values():
+        if ids := docker(vm, "ps", "-aq").split():
+            out += [shape(c) for c in json.loads(docker(vm, "container", "inspect", *ids))]
+    return out
+
+
+def list_(args):
+    got = [c for c in all_containers() if {"--all", "-a"} & set(args) or c["status"]["state"] == "running"]
+    print(json.dumps(got) if "json" in args else "\n".join(c["id"] for c in got))
+
+
+def each(*verb):
+    def go(args):
+        for name in (a for a in args if not a.startswith("-")):
+            docker(vm_of(name), *verb, name)
+            print(name)
+    return go
+
+
+def image_add(what, arg):
+    """A machine takes one image more, and is saved as the moment that new machines are copies of."""
+    had = images()
+    if had:
+        birth = {"from": had[0]["snapshot"]}
+    else:
+        birth = {"from": "base", "memory_mb": int(os.environ.get("HUT_CONTAINERS_MB", "12288"))}
+    vm = json.loads(ask("POST", "/machines", {**birth, "count": 1, "internet": True}).read())["machines"][0]["id"]
+    try:
+        if not had:
+            sh(vm, BOOT)
+        for name, text in (("pump.py", PUMP), ("end.py", END), ("saver.sh", SAVER)):
+            put(vm, f"/usr/local/lib/{name}", text.encode())
+        sh(vm, "[ ! -f /run/saver ] || kill $(cat /run/saver); setsid sh /usr/local/lib/saver.sh >/dev/null 2>&1 </dev/null & echo $! > /run/saver")
+        if what == "load":
+            with open(arg, "rb") as f:
+                ask("PUT", f"/machines/{vm}/files?path=/var/tmp/image.tar&mode=600", f).read()
+            index = json.loads(sh(vm, "tar -xOf /var/tmp/image.tar index.json"))
+            notes = index["manifests"][0].get("annotations", {})
+            ref = full(next((notes[k] for k in ("com.apple.containerization.image.name", "io.containerd.image.name") if k in notes), Path(arg).stem))
+            short = ref.removeprefix("docker.io/library/")
+            sh(vm, f"skopeo copy -q oci-archive:/var/tmp/image.tar docker-daemon:{shlex.quote(short)} && rm /var/tmp/image.tar", 1800)
+        else:
+            ref = full(arg)
+            docker(vm, "pull", "-q", ref)
+        i = json.loads(docker(vm, "image", "inspect", ref))[0]
+        name = f"images-{uuid.uuid4().hex[:8]}"
+        sh(vm, "sync; fstrim / 2>/dev/null; echo 1 > /proc/sys/vm/drop_caches")
+        ask("POST", f"/machines/{vm}/snapshot", {"name": name}).read()
+    finally:
+        ask("DELETE", f"/machines/{vm}")
+    row = {"id": i["Id"].removeprefix("sha256:"), "configuration": {"name": ref, "creationDate": i["Created"], "descriptor": {"digest": i["Id"]}},
+           "variants": [{"size": i["Size"]}]}
+    rows = [{**r, "snapshot": name} for r in [row, *(r for r in had if r["configuration"]["name"] != ref)]]
+    IMAGES.write_text(json.dumps(rows, indent=1))
+    if had:
+        ask("DELETE", f"/snapshots/{had[0]['snapshot']}")
+    print(ref)
+
+
+def image(args):
+    what, rest = args[0], args[1:]
+    if what in ("load", "pull"):
+        image_add(what, rest[-1])
+    elif what in ("list", "ls"):
+        print(json.dumps(images()) if "json" in rest else "\n".join(i["configuration"]["name"] for i in images()))
+    elif what == "inspect":
+        found = [i for i in images() if i["configuration"]["name"] in {full(r) for r in rest}]
+        if not found:
+            raise Wrong(f"image not found: {' '.join(rest)}")
+        print(json.dumps(found))
+    else:
+        raise Wrong(f"image {what} isn't there")
+
+
+def system(args):
+    pid = HOME / "server.pid"
+    if args == ["stop"]:
+        for m in json.loads(ask("GET", "/machines").read())["machines"]:
+            ask("DELETE", f"/machines/{m['id']}")
+        shutil.rmtree(NETS, ignore_errors=True)
+        os.kill(int(pid.read_text()), 15)
+        return
+    if args != ["start"]:
+        raise Wrong("system start or system stop")
+    HOME.mkdir(parents=True, exist_ok=True)
+    disk = HOME / "disk"
+    if not disk.exists():
+        subprocess.run(["cp", "-c", KIT / "debian.disk", disk], check=True)
+        os.truncate(disk, int(os.environ.get("HUT_CONTAINERS_DISK_GB", "40")) << 30)
+    with open(HOME / "log", "ab") as log:
+        p = subprocess.Popen([KIT / "mitosis", "serve", "machines", KIT / "vmlinuz", KIT / "initrd.gz", "--disk", disk, "--cpus", "4"],
+                             cwd=HOME, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    pid.write_text(str(p.pid))
+    for _ in range(600):
+        try:
+            ask("GET", "/health")
+            return
+        except Wrong:
+            if p.poll() is not None:
+                break
+            time.sleep(0.1)
+    raise Wrong(f"the machine server didn't start, see {HOME / 'log'}")
+
+
+def inspect(args):
+    print(json.dumps([shape(json.loads(docker(vm_of(n), "container", "inspect", n))[0]) for n in args]))
+
+
+COMMANDS = {"system": system, "network": network, "image": image, "run": run, "exec": exec_, "inspect": inspect, "list": list_, "ls": list_,
+            "rm": each("rm", "-f"), "delete": each("rm", "-f"), "stop": each("stop"), "start": each("start"),
+            "logs": lambda a: stream(vm_of(a[-1]), [DOCKER, "logs", a[-1]])}
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] not in COMMANDS:
+        sys.exit(f"{__doc__}" if not args else f"Error: {args[0]} isn't there")
+    try:
+        sys.exit(COMMANDS[args[0]](args[1:]) or 0)
+    except Wrong as e:
+        sys.exit(f"Error: {e}")
+
+
+if __name__ == "__main__":
+    main()
